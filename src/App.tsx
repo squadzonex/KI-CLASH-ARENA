@@ -1,0 +1,932 @@
+/**
+ * @license
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+import { PointerEvent, useCallback, useEffect, useRef, useState } from 'react';
+import { Crown, Flame, Heart, Settings, Volume2, VolumeX } from 'lucide-react';
+import {
+  ControlDrawer,
+  TikTokConnectionState,
+  WsConnectionState,
+} from './components/ControlDrawer';
+import { KiClashEngine } from './game/engine';
+import {
+  ARENA_META,
+  DEFAULT_STUDIO_SETTINGS,
+  STYLE_DISPLAY_NAMES,
+  colorForName,
+  isValidWsUrl,
+  parseLiveStudioParams,
+} from './game/rules';
+import { getCutinSpriteUrl } from './game/sprites';
+import { HudSnapshot, StudioSettings } from './game/types';
+
+function getDefaultWsUrl(): string {
+  if (typeof window === 'undefined') return 'ws://localhost:3000/ws';
+  const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+  return `${proto}//${window.location.host}/ws`;
+}
+
+function loadSavedTiktokHandle(): string {
+  try {
+    return window.localStorage.getItem('ki_clash_tiktok_handle') || '';
+  } catch {
+    return '';
+  }
+}
+
+const INITIAL_HUD: HudSnapshot = {
+  queue: ['Sora', 'Ruby', 'Zane', 'Nia', 'Leo', 'Hana'],
+  leaderboard: [
+    { name: 'Kairo', wins: 4 },
+    { name: 'Freya', wins: 3 },
+    { name: 'Sora', wins: 2 },
+    { name: 'Nia', wins: 1 },
+  ],
+  topGifters: [],
+  notifs: [],
+  chatLogs: [],
+  spotlight: null,
+  commanderWelcome: null,
+  transformCutin: null,
+  votes: { p1: 0, p2: 0 },
+  likeGoal: { current: 0, target: 100, combosTriggered: 0 },
+  chatHype: { current: 0, target: 8, burstsTriggered: 0 },
+  beamActive: false,
+  beamPhase: 'none',
+  beamRatio: 0.5,
+  flurryActive: false,
+  ultimateActive: false,
+  ultimateLabel: null,
+  p1Name: 'Kairo',
+  p2Name: 'Freya',
+  p1Style: 'solar',
+  p2Style: 'emerald',
+  p1Hp: 1000,
+  p2Hp: 1000,
+  p1Rage: 0,
+  p2Rage: 0,
+  p1Super: false,
+  p2Super: false,
+  p1Combo: 0,
+  p2Combo: 0,
+  p1Wins: 0,
+  p2Wins: 3,
+  arenaTheme: 'canyon',
+  floorDamage: 0,
+  winnerText: null,
+  bossRaid: null,
+};
+
+export default function App() {
+  const stageRef = useRef<HTMLDivElement | null>(null);
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const engineRef = useRef<KiClashEngine | null>(null);
+  const wsRef = useRef<WebSocket | null>(null);
+
+  const [hud, setHud] = useState<HudSnapshot>(INITIAL_HUD);
+  const [settings, setSettings] = useState<StudioSettings>(DEFAULT_STUDIO_SETTINGS);
+  const [drawerOpen, setDrawerOpen] = useState(false);
+  const [muted, setMuted] = useState(false);
+  const [liveMode, setLiveMode] = useState(false);
+  const [wsUrl, setWsUrl] = useState<string>(getDefaultWsUrl);
+  const [wsStatus, setWsStatus] = useState<WsConnectionState>('offline');
+  const [tiktokHandle, setTiktokHandle] = useState<string>(loadSavedTiktokHandle);
+  const [tiktokStatus, setTiktokStatus] = useState<TikTokConnectionState>({
+    status: 'disconnected',
+    uniqueId: '',
+    viewerCount: 0,
+    error: null,
+  });
+
+  const connectWebSocket = useCallback((targetUrl: string) => {
+    const clean = targetUrl.trim();
+    if (!isValidWsUrl(clean)) {
+      setWsStatus('offline');
+      return;
+    }
+    if (wsRef.current) {
+      wsRef.current.close();
+      wsRef.current = null;
+    }
+    try {
+      setWsStatus('connecting');
+      const socket = new WebSocket(clean);
+      wsRef.current = socket;
+      socket.onopen = () => {
+        setWsStatus('online');
+      };
+      socket.onmessage = (evt) => {
+        try {
+          const parsed = JSON.parse(String(evt.data));
+          if (parsed && parsed.type === 'tiktok_status') {
+            setTiktokStatus({
+              status: parsed.status || 'disconnected',
+              uniqueId: String(parsed.uniqueId || ''),
+              viewerCount: Number(parsed.viewerCount || 0),
+              error: parsed.error ? String(parsed.error) : null,
+            });
+            return;
+          }
+          engineRef.current?.handleIncomingPayload(parsed);
+        } catch {
+          // Ignore malformed external bridge packets
+        }
+      };
+      socket.onerror = () => {
+        setWsStatus('offline');
+      };
+      socket.onclose = () => {
+        wsRef.current = null;
+        setWsStatus('offline');
+      };
+    } catch {
+      setWsStatus('offline');
+    }
+  }, []);
+
+  const handleTiktokHandleChange = useCallback((val: string) => {
+    setTiktokHandle(val);
+    try {
+      window.localStorage.setItem('ki_clash_tiktok_handle', val);
+    } catch {
+      // Ignore storage errors
+    }
+  }, []);
+
+  const connectTiktok = useCallback(async (rawHandle: string) => {
+    const clean = rawHandle.trim();
+    if (!clean) return;
+    handleTiktokHandleChange(clean);
+    setTiktokStatus((prev) => ({
+      ...prev,
+      status: 'connecting',
+      uniqueId: clean.replace(/^@+/, ''),
+      error: null,
+    }));
+    try {
+      const res = await fetch('/api/tiktok/connect', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ uniqueId: clean }),
+      });
+      const json = await res.json();
+      if (json?.state) {
+        setTiktokStatus({
+          status: json.state.status || (json.ok ? 'connected' : 'error'),
+          uniqueId: String(json.state.uniqueId || ''),
+          viewerCount: Number(json.state.viewerCount || 0),
+          error: json.state.error || (!json.ok ? json.error : null),
+        });
+      }
+    } catch {
+      setTiktokStatus((prev) => ({
+        ...prev,
+        status: 'error',
+        error: 'Server lokal belum aktif (jalankan npm run dev / Start_Windows11.bat).',
+      }));
+    }
+  }, [handleTiktokHandleChange]);
+
+  const disconnectTiktok = useCallback(async () => {
+    try {
+      const res = await fetch('/api/tiktok/disconnect', { method: 'POST' });
+      const json = await res.json();
+      if (json?.state) {
+        setTiktokStatus({
+          status: json.state.status || 'disconnected',
+          uniqueId: String(json.state.uniqueId || ''),
+          viewerCount: Number(json.state.viewerCount || 0),
+          error: null,
+        });
+      }
+    } catch {
+      setTiktokStatus((prev) => ({ ...prev, status: 'disconnected', error: null }));
+    }
+  }, []);
+
+  const handleToggleWs = useCallback(() => {
+    if (
+      wsRef.current &&
+      (wsRef.current.readyState === WebSocket.OPEN ||
+        wsRef.current.readyState === WebSocket.CONNECTING)
+    ) {
+      wsRef.current.close();
+      wsRef.current = null;
+      setWsStatus('offline');
+      return;
+    }
+    connectWebSocket(wsUrl);
+  }, [connectWebSocket, wsUrl]);
+
+  // Mount Canvas & Simulation Engine once (zero React reconciliation in frame loop)
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    const stage = stageRef.current;
+    if (!canvas || !stage) return;
+
+    const engine = new KiClashEngine(
+      canvas,
+      (snapshot) => {
+        setHud(snapshot);
+        document.body.dataset.state = snapshot.winnerText
+          ? 'gameover'
+          : snapshot.beamActive
+            ? 'beam'
+            : snapshot.ultimateActive
+              ? 'ultimate'
+              : 'playing';
+      },
+      (nextSettings) => {
+        setSettings(nextSettings);
+      },
+    );
+    engineRef.current = engine;
+
+    const applySize = () => {
+      const rect = stage.getBoundingClientRect();
+      engine.resize(rect.width, rect.height);
+    };
+    applySize();
+
+    const observer = new ResizeObserver(() => {
+      applySize();
+    });
+    observer.observe(stage);
+
+    document.body.dataset.state = 'playing';
+    engine.start();
+
+    // Parse TikTok Live Studio URL parameters (?live=1&bg=chroma|transparent&fps=30|60&ws=...&tiktok=@user)
+    const params = parseLiveStudioParams(window.location.search);
+    if (params.liveMode) {
+      setLiveMode(true);
+    }
+    if (params.backgroundMode) {
+      engine.setBackgroundMode(params.backgroundMode, false);
+    }
+    if (params.fpsTarget) {
+      engine.setFpsTarget(params.fpsTarget, false);
+    }
+    if (params.showChatFeed !== null) {
+      engine.updateSettings({ showChatFeed: params.showChatFeed }, false);
+    }
+    const targetWs = params.wsUrl || getDefaultWsUrl();
+    setWsUrl(targetWs);
+    connectWebSocket(targetWs);
+
+    fetch('/api/tiktok/status')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data) => {
+        if (data) {
+          setTiktokStatus({
+            status: data.status || 'disconnected',
+            uniqueId: String(data.uniqueId || ''),
+            viewerCount: Number(data.viewerCount || 0),
+            error: data.error ? String(data.error) : null,
+          });
+        }
+      })
+      .catch(() => {
+        // Offline/static fallback
+      });
+
+    if (params.tiktokHandle) {
+      void connectTiktok(params.tiktokHandle);
+    }
+
+    return () => {
+      observer.disconnect();
+      engine.destroy();
+      engineRef.current = null;
+      if (wsRef.current) {
+        wsRef.current.close();
+        wsRef.current = null;
+      }
+    };
+  }, [connectTiktok, connectWebSocket]);
+
+  useEffect(() => {
+    document.body.classList.toggle('live-mode', liveMode);
+    const id = window.setTimeout(() => {
+      const stage = stageRef.current;
+      if (stage && engineRef.current) {
+        const rect = stage.getBoundingClientRect();
+        engineRef.current.resize(rect.width, rect.height);
+      }
+    }, 50);
+    return () => window.clearTimeout(id);
+  }, [liveMode]);
+
+  // Apply transparent or chroma key background cleanly for TikTok Live Studio / OBS compositing
+  useEffect(() => {
+    const prevHtmlBg = document.documentElement.style.background;
+    const prevBodyBg = document.body.style.background;
+
+    if (settings.backgroundMode === 'transparent') {
+      document.documentElement.style.background = 'transparent';
+      document.body.style.background = 'transparent';
+    } else if (settings.backgroundMode === 'chroma') {
+      document.documentElement.style.background = '#00ff00';
+      document.body.style.background = '#00ff00';
+    } else {
+      document.documentElement.style.background = prevHtmlBg;
+      document.body.style.background = prevBodyBg;
+    }
+
+    return () => {
+      document.documentElement.style.background = prevHtmlBg;
+      document.body.style.background = prevBodyBg;
+    };
+  }, [settings.backgroundMode]);
+
+  const handleCanvasPointerDown = (e: PointerEvent<HTMLCanvasElement>) => {
+    const rect = e.currentTarget.getBoundingClientRect();
+    const relX = (e.clientX - rect.left) / Math.max(1, rect.width);
+    engineRef.current?.handleCanvasTap(relX);
+  };
+
+  const handleToggleMute = () => {
+    const nextMuted = engineRef.current?.toggleMute() ?? !muted;
+    setMuted(nextMuted);
+  };
+
+  const handleToggleLiveMode = () => {
+    setDrawerOpen(false);
+    setLiveMode((prev) => !prev);
+  };
+
+  const isChroma = settings.backgroundMode === 'chroma';
+  const isTransparent = settings.backgroundMode === 'transparent';
+
+  const totalVotes = hud.votes.p1 + hud.votes.p2;
+  const p1VotePct = totalVotes > 0 ? Math.round((hud.votes.p1 / totalVotes) * 100) : 50;
+  const likePct = Math.min(
+    100,
+    Math.round((hud.likeGoal.current / Math.max(1, hud.likeGoal.target)) * 100),
+  );
+  const hypePct = Math.min(
+    100,
+    Math.round((hud.chatHype.current / Math.max(1, hud.chatHype.target)) * 100),
+  );
+
+  return (
+    <main
+      className={`relative flex h-screen w-screen items-center justify-center overflow-hidden ${
+        liveMode ? 'p-0' : 'p-2.5'
+      } ${
+        isTransparent
+          ? 'bg-transparent'
+          : isChroma
+            ? 'bg-[#00ff00]'
+            : liveMode
+              ? 'bg-black'
+              : ''
+      }`}
+    >
+      {/* Subtle hover-only control button when in full-bleed TikTok Live Mode */}
+      {liveMode && (
+        <button
+          type="button"
+          onClick={handleToggleLiveMode}
+          aria-label="Keluar dari Mode Live"
+          className="fixed top-2.5 right-2.5 z-50 flex cursor-pointer items-center gap-1.5 rounded-lg border border-amber-300/60 bg-[#0a121a]/85 px-3 py-1.5 text-[11px] font-extrabold text-amber-300 opacity-20 transition-opacity hover:opacity-100"
+        >
+          <Settings className="h-3.5 w-3.5" />
+          Kontrol
+        </button>
+      )}
+
+      {/* 9:16 Portrait Stage (TikTok Live Studio Standard) */}
+      <div
+        ref={stageRef}
+        data-bg-mode={settings.backgroundMode}
+        className={`relative overflow-hidden ${
+          isTransparent
+            ? 'bg-transparent'
+            : isChroma
+              ? 'bg-[#00ff00]'
+              : 'bg-[#132541]'
+        } ${
+          liveMode
+            ? 'h-screen max-w-full rounded-none border-0 shadow-none'
+            : isTransparent
+              ? 'h-[min(96vh,880px)] max-w-full rounded-[24px] border-2 border-dashed border-slate-400/60 shadow-none'
+              : 'h-[min(96vh,880px)] max-w-full rounded-[24px] border-4 border-[#0a0f16] shadow-[0_24px_72px_rgba(0,0,0,0.86)]'
+        }`}
+        style={{ aspectRatio: '9 / 16' }}
+      >
+        <canvas
+          ref={canvasRef}
+          data-testid="arena-canvas"
+          onPointerDown={handleCanvasPointerDown}
+          className="block h-full w-full cursor-pointer touch-none"
+        />
+
+        {/* Top HUD (No backdrop-blur over live Canvas2D for smooth GPU compositing) */}
+        <div className="pointer-events-none absolute top-0 right-0 left-0 z-20 flex flex-col gap-1.5 p-2.5">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex min-w-0 items-center gap-1.5 rounded-lg bg-[#09111a]/84 px-2.5 py-1 text-[10px] font-black tracking-wider text-white">
+              <span
+                aria-hidden="true"
+                className="h-2 w-2 shrink-0 rounded-full bg-red-500 shadow-[0_0_8px_rgba(239,68,68,0.85)]"
+              />
+              <span className="truncate">
+                KI CLASH · <span className="text-amber-300">{ARENA_META[hud.arenaTheme].name}</span>
+              </span>
+            </div>
+
+            {!liveMode && (
+              <div className="pointer-events-auto flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={handleToggleMute}
+                  aria-label={muted ? 'Aktifkan suara' : 'Bisukan suara'}
+                  className="flex h-7 w-7 cursor-pointer items-center justify-center rounded-lg border border-slate-500/50 bg-[#09111a]/88 text-slate-100 transition hover:border-amber-300 active:scale-95"
+                >
+                  {muted ? <VolumeX className="h-3.5 w-3.5" /> : <Volume2 className="h-3.5 w-3.5" />}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setDrawerOpen((prev) => !prev)}
+                  aria-expanded={drawerOpen}
+                  className="flex h-7 cursor-pointer items-center gap-1 rounded-lg border border-slate-500/50 bg-[#09111a]/88 px-2.5 text-[11px] font-extrabold whitespace-nowrap text-slate-100 transition hover:border-amber-300 active:scale-95"
+                >
+                  <Settings className="h-3.5 w-3.5" />
+                  Kontrol
+                </button>
+              </div>
+            )}
+          </div>
+
+          {/* Floating Event Notification Feed */}
+          <div aria-live="polite" className="flex min-h-[18px] flex-col items-center gap-1">
+            {hud.notifs.map((n) => (
+              <div
+                key={n.id}
+                style={{ backgroundColor: n.bg }}
+                className="animate-notif max-w-[92%] truncate rounded-md px-2.5 py-0.5 text-[10px] font-extrabold text-white shadow-md"
+              >
+                {n.text}
+              </div>
+            ))}
+          </div>
+
+          {/* Up Next Challenger Queue */}
+          <div className="flex items-center gap-2 rounded-xl border border-white/15 bg-[#09111a]/78 px-2.5 py-1.5">
+            <span className="shrink-0 text-[9px] font-black tracking-wider text-amber-300">
+              UP NEXT
+            </span>
+            <div className="flex flex-1 items-center gap-1 overflow-hidden">
+              {hud.queue.slice(0, 7).map((name, idx) => (
+                <div
+                  key={`${name}-${idx}`}
+                  title={name}
+                  style={{ backgroundColor: colorForName(name) }}
+                  className="flex h-[22px] w-[22px] shrink-0 items-center justify-center rounded-full border-2 border-white/90 text-[9px] font-black text-white"
+                >
+                  {name.charAt(0).toUpperCase()}
+                </div>
+              ))}
+            </div>
+            <span
+              data-testid="upnext-count"
+              className="tabular-nums rounded bg-white/15 px-1.5 py-0.5 text-[9.5px] font-black text-white"
+            >
+              +{hud.queue.length}
+            </span>
+          </div>
+        </div>
+
+        {/* Left Perimeter: Top Winners & Top Gifters */}
+        <div className="pointer-events-none absolute top-[32%] left-2.5 z-15 flex w-[114px] flex-col gap-1.5">
+          <section
+            aria-label="Top Winners"
+            className="rounded-xl border border-white/15 bg-[#09111a]/80 px-2 py-1.5"
+          >
+            <div className="mb-1 border-b border-white/15 pb-1 text-[8.5px] font-black tracking-wider text-amber-300">
+              TOP WINNERS
+            </div>
+            <div className="flex flex-col gap-1">
+              {hud.leaderboard.map((row, idx) => (
+                <div
+                  key={row.name}
+                  className="flex items-center justify-between gap-1 text-[9.5px] font-bold"
+                >
+                  <div className="flex min-w-0 items-center gap-1">
+                    <span className="tabular-nums w-2.5 text-[8.5px] text-slate-400">
+                      {idx + 1}
+                    </span>
+                    <span
+                      style={{ backgroundColor: colorForName(row.name) }}
+                      className="flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded-full text-[8px] font-black text-white"
+                    >
+                      {row.name.charAt(0).toUpperCase()}
+                    </span>
+                    <span className="max-w-[54px] truncate text-slate-100">{row.name}</span>
+                  </div>
+                  <span className="tabular-nums font-black text-amber-300">{row.wins}</span>
+                </div>
+              ))}
+            </div>
+          </section>
+
+          {hud.topGifters.length > 0 && (
+            <section
+              aria-label="Top Gifter"
+              className="rounded-xl border border-amber-300/30 bg-[#09111a]/80 px-2 py-1.5"
+            >
+              <div className="mb-1 flex items-center gap-1 border-b border-white/15 pb-1 text-[8.5px] font-black tracking-wider text-amber-200">
+                <Crown className="h-2.5 w-2.5 text-amber-300" />
+                TOP GIFTER
+              </div>
+              <div className="flex flex-col gap-1">
+                {hud.topGifters.map((g, idx) => (
+                  <div
+                    key={g.name}
+                    className="flex items-center justify-between gap-1 text-[9px] font-bold"
+                  >
+                    <span className="max-w-[66px] truncate text-slate-100">
+                      {idx + 1}. {g.name}
+                    </span>
+                    <span className="tabular-nums font-black text-amber-300">
+                      {g.coins}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            </section>
+          )}
+        </div>
+
+        {/* Automatic Top Gifter Spotlight Banner */}
+        {hud.spotlight && (
+          <div
+            role="status"
+            aria-live="assertive"
+            data-testid="gifter-spotlight"
+            className="pointer-events-none absolute top-[22%] right-3 left-3 z-30 flex justify-center"
+          >
+            <div className="animate-notif flex items-center gap-2 rounded-xl border-2 border-amber-300 bg-[#0c1522]/95 px-3 py-1.5 shadow-[0_8px_24px_rgba(0,0,0,0.65)]">
+              <Crown className="h-4 w-4 shrink-0 text-amber-300" />
+              <div className="min-w-0 leading-tight">
+                <div className="text-[8.5px] font-black tracking-wider text-amber-300">
+                  {hud.spotlight.label}
+                </div>
+                <div className="truncate text-[12px] font-black text-white">
+                  {hud.spotlight.name}{' '}
+                  <span className="tabular-nums text-[10px] font-extrabold text-amber-200">
+                    ({hud.spotlight.coins} koin)
+                  </span>
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* Commander Welcome Celebration Banner (for joined viewers) */}
+        {hud.commanderWelcome &&
+          !hud.spotlight &&
+          !hud.transformCutin &&
+          !hud.beamActive &&
+          !hud.ultimateActive && (
+            <div
+              role="status"
+              aria-live="polite"
+              data-testid="commander-welcome"
+              className="pointer-events-none absolute top-[22%] right-3 left-3 z-25 flex justify-center"
+            >
+              <div
+                className={`animate-notif flex max-w-full flex-col items-center rounded-xl border-2 bg-[#0b1320]/94 px-3 py-1.5 text-center shadow-[0_8px_24px_rgba(0,0,0,0.7)] ${
+                  hud.commanderWelcome.side === 'p1'
+                    ? 'border-amber-400'
+                    : 'border-sky-400'
+                }`}
+              >
+                <div className="text-[8px] font-black tracking-wider text-amber-300">
+                  KOMANDAN BARU! · {STYLE_DISPLAY_NAMES[hud.commanderWelcome.styleKey].toUpperCase()} ({hud.commanderWelcome.fighterName.toUpperCase()})
+                </div>
+                <div className="truncate text-[12.5px] font-black text-white">
+                  {hud.commanderWelcome.user} +14 RAGE!
+                </div>
+                <div className="text-[8.5px] font-bold text-slate-200">
+                  Ketik: <span className="text-orange-300">gas</span> ·{' '}
+                  <span className="text-rose-300">marah</span> ·{' '}
+                  <span className="text-sky-300">tembak</span> ·{' '}
+                  <span className="text-emerald-300">heal</span> ·{' '}
+                  <span className="text-amber-300">ult</span>
+                </div>
+              </div>
+            </div>
+          )}
+
+        {/* Dramatic Anime Transformation Cut-In Banner (when enraged / awakened!) */}
+        {hud.transformCutin && !hud.beamActive && !hud.ultimateActive && (
+          <div
+            role="status"
+            aria-live="assertive"
+            data-testid="transform-cutin"
+            className="pointer-events-none absolute top-[20%] right-0 left-0 z-25 flex items-center"
+          >
+            <div
+              style={{ borderColor: hud.transformCutin.color }}
+              className="animate-notif relative flex h-[68px] w-full items-center justify-between overflow-hidden border-y-2 bg-[#070d18]/92 px-2.5 shadow-[0_10px_28px_rgba(0,0,0,0.85)]"
+            >
+              <img
+                src={getCutinSpriteUrl(hud.transformCutin.styleKey)}
+                alt={hud.transformCutin.formName}
+                className={`h-[78px] w-[124px] shrink-0 object-cover object-top ${
+                  hud.transformCutin.side === 'p2' ? 'order-2 -scale-x-100' : 'order-1'
+                }`}
+              />
+              <div
+                className={`min-w-0 flex-1 px-2 ${
+                  hud.transformCutin.side === 'p2' ? 'order-1 text-left' : 'order-2 text-right'
+                }`}
+              >
+                <div
+                  style={{ color: hud.transformCutin.color }}
+                  className="truncate text-[8.5px] font-black tracking-wider uppercase"
+                >
+                  AMUKAN KI! · {hud.transformCutin.fighterName}
+                </div>
+                <div
+                  className="font-anime text-[18px] leading-tight font-black tracking-tight text-white"
+                  style={{
+                    textShadow: `0 2px 0 #091018, 0 0 14px ${hud.transformCutin.color}`,
+                    WebkitTextStroke: '0.8px #091018',
+                  }}
+                >
+                  {hud.transformCutin.formName}
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* Hit Combo Counters */}
+        {hud.p1Combo >= 2 && (
+          <div
+            data-testid="combo-p1"
+            className="pointer-events-none absolute top-[24%] left-3 z-20 flex flex-col items-start"
+          >
+            <span
+              className="font-anime text-[22px] leading-none font-black text-amber-300 italic"
+              style={{ textShadow: '0 2px 0 #091018', WebkitTextStroke: '1px #091018' }}
+            >
+              {hud.p1Combo}x
+            </span>
+            <span className="text-[8.5px] font-black tracking-wider text-white">COMBO!</span>
+          </div>
+        )}
+        {hud.p2Combo >= 2 && (
+          <div
+            data-testid="combo-p2"
+            className="pointer-events-none absolute top-[24%] right-3 z-20 flex flex-col items-end"
+          >
+            <span
+              className="font-anime text-[22px] leading-none font-black text-sky-300 italic"
+              style={{ textShadow: '0 2px 0 #091018', WebkitTextStroke: '1px #091018' }}
+            >
+              {hud.p2Combo}x
+            </span>
+            <span className="text-[8.5px] font-black tracking-wider text-white">COMBO!</span>
+          </div>
+        )}
+
+        {/* Ultimate Move Cut-In Banner */}
+        <div
+          aria-live="assertive"
+          data-testid="ultimate-banner"
+          className={`pointer-events-none absolute top-[19%] right-2 left-2 z-25 flex flex-col items-center transition-all duration-200 ${
+            hud.ultimateActive && !hud.beamActive
+              ? 'scale-100 opacity-100'
+              : 'scale-90 opacity-0'
+          }`}
+        >
+          <div className="rounded-md border border-amber-300/80 bg-[#09111a]/90 px-2.5 py-0.5 text-[9px] font-black tracking-widest text-amber-300">
+            ULTIMATE!
+          </div>
+          <div
+            className="font-anime mt-0.5 text-center text-[28px] leading-none font-black text-white"
+            style={{
+              textShadow: '0 4px 0 #091018, 0 0 20px rgba(251, 191, 36, 0.85)',
+              WebkitTextStroke: '1.4px #091018',
+            }}
+          >
+            {hud.ultimateLabel || ''}
+          </div>
+        </div>
+
+        {/* Dramatic Beam Clash Banner */}
+        <div
+          aria-live="assertive"
+          className={`pointer-events-none absolute top-[18.5%] right-0 left-0 z-25 flex flex-col items-center transition-all duration-200 ${
+            hud.beamActive ? 'scale-100 opacity-100' : 'scale-90 opacity-0'
+          }`}
+        >
+          <div
+            className="font-anime text-[36px] leading-none font-black text-amber-300"
+            style={{
+              textShadow: '0 4px 0 #091018, 0 0 22px rgba(251, 191, 36, 0.8)',
+              WebkitTextStroke: '1.8px #091018',
+            }}
+          >
+            {hud.beamPhase === 'charge' ? 'CHARGE!' : 'BEAM CLASH!'}
+          </div>
+          {hud.beamPhase === 'firing' && (
+            <>
+              <div className="mt-1.5 w-[68%] overflow-hidden rounded-full border border-amber-300/70 bg-[#09111a]/90 p-0.5">
+                <div className="flex h-2 w-full overflow-hidden rounded-full bg-sky-500">
+                  <div
+                    className="h-full bg-amber-400 transition-[width] duration-75"
+                    style={{ width: `${Math.round(hud.beamRatio * 100)}%` }}
+                  />
+                </div>
+              </div>
+              <div className="mt-1.5 rounded-md border border-amber-300 bg-[#09111a]/90 px-3 py-1 text-[10px] font-black tracking-wide text-white">
+                TAP KIRI / KANAN UNTUK MENDORONG!
+              </div>
+            </>
+          )}
+        </div>
+
+        {/* Bottom Live Chat Feed + Interactive Meter Strip + Command Legend */}
+        <div className="pointer-events-none absolute right-2.5 bottom-2 left-2.5 z-15 flex flex-col items-center gap-1.5">
+          {settings.showChatFeed && hud.chatLogs.length > 0 && (
+            <div
+              data-testid="live-chat-feed"
+              className="flex w-full flex-col gap-0.5 rounded-xl border border-white/15 bg-[#09111a]/78 px-2.5 py-1.5"
+            >
+              {hud.chatLogs.map((msg) => (
+                <div key={msg.id} className="flex items-center gap-1 text-[9.5px] leading-tight">
+                  {msg.team && (
+                    <span
+                      aria-hidden="true"
+                      className={`h-1.5 w-1.5 shrink-0 rounded-full ${
+                        msg.team === 'p1' ? 'bg-orange-400' : 'bg-sky-400'
+                      }`}
+                    />
+                  )}
+                  {msg.badge && (
+                    <span
+                      style={{ backgroundColor: msg.color || '#334155' }}
+                      className="shrink-0 rounded px-1 py-0.2 text-[8px] font-black text-slate-950"
+                    >
+                      {msg.badge}
+                    </span>
+                  )}
+                  <span
+                    style={{ color: colorForName(msg.user) }}
+                    className="max-w-[74px] shrink-0 truncate font-black"
+                  >
+                    {msg.user}:
+                  </span>
+                  <span className="min-w-0 flex-1 truncate font-semibold text-slate-100">
+                    {msg.text}
+                  </span>
+                  {msg.streak && msg.streak >= 2 && (
+                    <span className="tabular-nums shrink-0 rounded bg-amber-400/20 px-1 text-[8px] font-black text-amber-300">
+                      x{msg.streak}
+                    </span>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
+
+          <div className="flex w-full items-center gap-1.5 rounded-xl border border-white/15 bg-[#09111a]/82 px-2 py-1.5">
+            {/* Like Goal */}
+            <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+              <div className="flex items-center justify-between text-[8px] font-black text-rose-200">
+                <span className="flex items-center gap-0.5">
+                  <Heart className="h-2.5 w-2.5 fill-rose-400 text-rose-400" />
+                  LIKE
+                </span>
+                <span data-testid="like-goal-text" className="tabular-nums">
+                  {hud.likeGoal.current}/{hud.likeGoal.target}
+                </span>
+              </div>
+              <div className="h-1.5 w-full overflow-hidden rounded-full bg-slate-800">
+                <div
+                  className="h-full bg-rose-500 transition-[width] duration-150"
+                  style={{ width: `${likePct}%` }}
+                />
+              </div>
+            </div>
+
+            <div aria-hidden="true" className="h-5 w-px bg-white/15" />
+
+            {/* Chat Hype Bonus */}
+            <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+              <div className="flex items-center justify-between text-[8px] font-black text-amber-200">
+                <span className="flex items-center gap-0.5">
+                  <Flame className="h-2.5 w-2.5 fill-amber-400 text-amber-400" />
+                  HYPE
+                </span>
+                <span data-testid="chat-hype-text" className="tabular-nums">
+                  {hud.chatHype.current}/{hud.chatHype.target}
+                </span>
+              </div>
+              <div className="h-1.5 w-full overflow-hidden rounded-full bg-slate-800">
+                <div
+                  className="h-full bg-amber-400 transition-[width] duration-150"
+                  style={{ width: `${hypePct}%` }}
+                />
+              </div>
+            </div>
+
+            <div aria-hidden="true" className="h-5 w-px bg-white/15" />
+
+            {/* Team Vote Tally */}
+            <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+              <div className="flex items-center justify-between text-[8px] font-black">
+                <span data-testid="vote-p1" className="tabular-nums text-orange-300">
+                  1:{hud.votes.p1}
+                </span>
+                <span className="text-[7px] tracking-wider text-slate-400">VOTE</span>
+                <span data-testid="vote-p2" className="tabular-nums text-sky-300">
+                  2:{hud.votes.p2}
+                </span>
+              </div>
+              <div className="flex h-1.5 w-full overflow-hidden rounded-full bg-sky-500/80">
+                <div
+                  className="h-full bg-orange-500 transition-[width] duration-150"
+                  style={{ width: `${p1VotePct}%` }}
+                />
+              </div>
+            </div>
+          </div>
+
+          <div className="flex max-w-full items-center gap-1.5 truncate rounded-lg bg-[#09111a]/82 px-2.5 py-1 text-[8.5px] font-extrabold text-slate-100">
+            <span className="text-amber-300">KETIK:</span>
+            <span className="text-sky-300">ikut</span>
+            <span aria-hidden="true" className="text-slate-500">·</span>
+            <span>1 / 2</span>
+            <span aria-hidden="true" className="text-slate-500">·</span>
+            <span className="text-orange-300">gas</span>
+            <span aria-hidden="true" className="text-slate-500">·</span>
+            <span className="text-rose-300">marah</span>
+            <span aria-hidden="true" className="text-slate-500">·</span>
+            <span className="text-emerald-300">heal</span>
+            <span aria-hidden="true" className="text-slate-500">·</span>
+            <span className="text-amber-200">ult</span>
+          </div>
+        </div>
+
+        {/* Collapsible Control & Studio Drawer */}
+        {!liveMode && (
+          <ControlDrawer
+            open={drawerOpen}
+            onClose={() => setDrawerOpen(false)}
+            settings={settings}
+            hud={hud}
+            wsUrl={wsUrl}
+            onWsUrlChange={setWsUrl}
+            wsStatus={wsStatus}
+            onToggleWs={handleToggleWs}
+            tiktokHandle={tiktokHandle}
+            onTiktokHandleChange={handleTiktokHandleChange}
+            tiktokStatus={tiktokStatus}
+            onConnectTiktok={connectTiktok}
+            onDisconnectTiktok={disconnectTiktok}
+            onUpdateSettings={(patch) => engineRef.current?.updateSettings(patch)}
+            onApplyPreset={(presetId) => engineRef.current?.applyPreset(presetId)}
+            onClearSavedData={() => engineRef.current?.clearSavedData()}
+            onCycleStyle={(side) => engineRef.current?.cycleFighterStyle(side)}
+            onJoinViewer={(name) => engineRef.current?.joinViewer(name)}
+            onHeal={(side) => engineRef.current?.triggerHeal(side)}
+            onPowerUp={(side) => engineRef.current?.triggerPowerUp(side)}
+            onRush={(side) => engineRef.current?.triggerRushCombo(side)}
+            onVanish={(side) => engineRef.current?.triggerInstantVanish(side)}
+            onBarrage={(side) => engineRef.current?.triggerKiBarrage(side)}
+            onFlurry={() => engineRef.current?.triggerMidAirFlurry()}
+            onUltimate={(side) => engineRef.current?.triggerUltimate(side)}
+            onBeamClash={() => engineRef.current?.startBeamClash()}
+            onSendLike={(count) => engineRef.current?.addLikes(count, 'Viewer')}
+            onCastVote={(side) => engineRef.current?.castVote(side, 'Viewer')}
+            onResetVotes={() => engineRef.current?.resetVotes()}
+            onSimulateGift={(giftName, user, coins) =>
+              engineRef.current?.handleGiftByName(giftName, user, coins)
+            }
+            onSimulateTopGifter={(name, coins) =>
+              engineRef.current?.simulateTopGifter(name, coins)
+            }
+            onSimulateChat={(user, text) =>
+              engineRef.current?.simulateChat(user, text)
+            }
+            onSpawnOrb={() => engineRef.current?.spawnArenaOrb()}
+            onStartBossRaid={(hp) => engineRef.current?.startBossRaid(hp)}
+            onStopBossRaid={() => engineRef.current?.endBossRaid(false)}
+            onAttackBossRaid={(attacker, damage) =>
+              engineRef.current?.attackBossRaid(attacker, damage)
+            }
+            onToggleLiveMode={handleToggleLiveMode}
+            onReset={() => engineRef.current?.resetArena()}
+          />
+        )}
+      </div>
+    </main>
+  );
+}

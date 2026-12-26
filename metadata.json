@@ -1,0 +1,6 @@
+{
+  "name": "KI CLASH ARENA",
+  "description": "Arena pertarungan anime 2D bergaya Dragon Ball dengan animasi halus, koreografi udara & bentrokan beam interaktif untuk TikTok Live Studio.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

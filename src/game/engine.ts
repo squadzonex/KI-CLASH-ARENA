@@ -1,0 +1,2647 @@
+import { AudioFX } from './audio';
+import { renderArena } from './renderer';
+import {
+  ALL_STYLE_KEYS,
+  ARENA_META,
+  BOSS_RAID_CONFIG,
+  DEFAULT_NAMES,
+  DEFAULT_STUDIO_SETTINGS,
+  FIGHTER_STYLES,
+  STUDIO_PRESETS,
+  STYLE_DISPLAY_NAMES,
+  SUPER_FORMS,
+  ULTIMATE_MOVES,
+  addChallengerToQueue,
+  advanceChatHype,
+  advanceFloorDamage,
+  advanceLikeGoal,
+  clampDt,
+  clampRage,
+  computeBossPhase,
+  computeDamage,
+  computeTimeScale,
+  ensureQueueSize,
+  getTopGifters,
+  getTopLeaderboard,
+  initBossRaidState,
+  isFighterEnraged,
+  isTopGifter,
+  parseChatCommand,
+  parseIncomingEvent,
+  pickHueShiftForViewer,
+  pickNextArenaTheme,
+  pickNextMeleeAction,
+  pickStyleForViewer,
+  pushBeamRatio,
+  recordBossRaidDamage,
+  recordGifterContribution,
+  recordLeaderboardWin,
+  resolveBeamWinner,
+  resolveChatRaidDamage,
+  resolveGiftAction,
+  resolveGiftRaidDamage,
+  sanitizeViewerName,
+} from './rules';
+import { resolveSpritePose } from './sprites';
+import {
+  clearAllStudioStorage,
+  loadGifters,
+  loadLeaderboard,
+  loadStudioSettings,
+  saveGifters,
+  saveLeaderboard,
+  saveStudioSettings,
+} from './storage';
+import {
+  ArenaWorld,
+  BackgroundMode,
+  ChatHypeState,
+  ChatLogItem,
+  CommanderWelcome,
+  Fighter,
+  FighterSide,
+  FighterStyleKey,
+  FpsTarget,
+  GiftActionKey,
+  GifterEntry,
+  HudSnapshot,
+  JointPose,
+  LeaderboardEntry,
+  LikeGoalState,
+  NotifItem,
+  OrbPickup,
+  SpotlightState,
+  StudioSettings,
+  TeamVotes,
+} from './types';
+
+function makeDefaultPose(): JointPose {
+  return {
+    lShoulder: 0.52,
+    lElbow: 1.0,
+    rShoulder: -0.4,
+    rElbow: 0.85,
+    lHip: 0.34,
+    lKnee: -0.46,
+    rHip: -0.42,
+    rKnee: -0.42,
+  };
+}
+
+function makeFighter(
+  side: FighterSide,
+  name: string,
+  wins: number,
+  styleKey: FighterStyleKey,
+  w: number,
+  floorY: number,
+): Fighter {
+  const isLeft = side === 'p1';
+  const x = isLeft ? w * 0.26 : w * 0.74;
+  return {
+    side,
+    name,
+    wins,
+    style: FIGHTER_STYLES[styleKey],
+    x,
+    y: floorY,
+    targetY: floorY,
+    vx: 0,
+    vy: 0,
+    facing: isLeft ? 1 : -1,
+    hp: 1000,
+    maxHp: 1000,
+    displayHp: 1000,
+    rage: 0,
+    powerTimer: 0,
+    transformFlash: 0,
+    comboCount: 0,
+    comboTimer: 0,
+    auraScale: 0.65,
+    auraPhase: Math.random() * Math.PI * 2,
+    ringCd: 0.45,
+    hitFlash: 0,
+    vanishFlash: 0,
+    squashX: 1,
+    squashY: 1,
+    torsoTilt: 0.08,
+    headTilt: 0,
+    bounce: Math.random() * Math.PI * 2,
+    isAirborne: false,
+    joints: makeDefaultPose(),
+    beltTail: Array.from({ length: 6 }, () => ({ x, y: floorY - 34 })),
+    scarf: Array.from({ length: 8 }, () => ({ x, y: floorY - 88 })),
+    action: null,
+    state: 'idle',
+    stateTimer: 0,
+    aiCd: 0.32 + Math.random() * 0.25,
+  };
+}
+
+export class KiClashEngine {
+  private canvas: HTMLCanvasElement;
+  private ctx: CanvasRenderingContext2D;
+  private onHudUpdate: (snap: HudSnapshot) => void;
+  private onSettingsUpdate: (settings: StudioSettings) => void;
+  private world: ArenaWorld;
+  private rafId: number | null = null;
+  private lastTs = 0;
+  private frameAccum = 0;
+  private hudTimer = 0;
+  private orbDropTimer = 11;
+  private orbIdCounter = 1;
+  private notifIdCounter = 1;
+  private chatIdCounter = 1;
+  private spotlightIdCounter = 1;
+  private welcomeIdCounter = 1;
+  private lastChatActionAt: Record<string, number> = {};
+  private viewerTeams = new Map<string, FighterSide>();
+  private viewerStyles = new Map<string, FighterStyleKey>();
+  private viewerHueShifts = new Map<string, number>();
+  private claimedSides = new Set<FighterSide>();
+  private viewerCommandCounts = new Map<string, number>();
+  private roundsPlayed = 0;
+
+  private settings: StudioSettings;
+  private queue: string[] = ['Sora', 'Ruby', 'Zane', 'Nia', 'Leo', 'Hana'];
+  private leaderboard: LeaderboardEntry[];
+  private gifters: GifterEntry[];
+  private votes: TeamVotes = { p1: 0, p2: 0 };
+  private likeGoal: LikeGoalState;
+  private chatHype: ChatHypeState = { current: 0, target: 8, burstsTriggered: 0 };
+  private spotlight: SpotlightState | null = null;
+  private commanderWelcome: CommanderWelcome | null = null;
+  private notifs: NotifItem[] = [];
+  private chatLogs: ChatLogItem[] = [];
+  private timers: number[] = [];
+
+  constructor(
+    canvas: HTMLCanvasElement,
+    onHudUpdate: (snap: HudSnapshot) => void,
+    onSettingsUpdate: (settings: StudioSettings) => void,
+  ) {
+    this.canvas = canvas;
+    const context = canvas.getContext('2d');
+    if (!context) {
+      throw new Error('Canvas 2D context unavailable');
+    }
+    this.ctx = context;
+    this.onHudUpdate = onHudUpdate;
+    this.onSettingsUpdate = onSettingsUpdate;
+
+    this.settings = loadStudioSettings();
+    AudioFX.setBgmEnabled(this.settings.bgmEnabled);
+    AudioFX.setAnnouncerEnabled(this.settings.announcerEnabled);
+    this.leaderboard = loadLeaderboard();
+    this.gifters = loadGifters();
+    this.likeGoal = { current: 0, target: this.settings.likeGoalTarget, combosTriggered: 0 };
+
+    const w = 360;
+    const h = 640;
+    const floorY = h * 0.81;
+    const initialArena = this.settings.arenaMode === 'auto' ? 'canyon' : this.settings.arenaMode;
+
+    this.world = {
+      w,
+      h,
+      floorY,
+      backgroundMode: this.settings.backgroundMode,
+      arenaTheme: initialArena,
+      floorDamage: 0,
+      koSlowMoTimer: 0,
+      koZoomFocusX: w * 0.5,
+      koZoomFocusY: floorY - 64,
+      time: 0,
+      hitstop: 0,
+      impactFlash: 0,
+      impactFlashInvert: false,
+      speedLineAlpha: 0,
+      camera: {
+        x: w * 0.5,
+        y: h * 0.5,
+        zoom: 1,
+        targetX: w * 0.5,
+        targetY: h * 0.5,
+        targetZoom: 1,
+        trauma: 0,
+        shakeX: 0,
+        shakeY: 0,
+      },
+      p1: makeFighter('p1', this.settings.defaultP1Name || 'Kairo', 0, 'solar', w, floorY),
+      p2: makeFighter('p2', this.settings.defaultP2Name || 'Freya', 3, 'emerald', w, floorY),
+      afterimages: [],
+      smearArcs: [],
+      impactStars: [],
+      kiOrbs: [],
+      orbPickups: [],
+      sparks: [],
+      dustClouds: [],
+      shockRings: [],
+      lightningArcs: [],
+      rocks: [],
+      craters: [],
+      floatTexts: [],
+      transformSeq: null,
+      beamClash: null,
+      ultimateSeq: null,
+      flurryClash: null,
+      bossRaid: null,
+      koBanner: null,
+    };
+
+    this.resize(360, 640);
+    this.onSettingsUpdate(this.cloneSettings());
+    this.pushNotif(`${this.world.p1.name} vs ${this.world.p2.name}!`, '#334155');
+    this.emitHud();
+  }
+
+  private cloneSettings(): StudioSettings {
+    return {
+      ...this.settings,
+      giftMappings: this.settings.giftMappings.map((m) => ({ ...m })),
+    };
+  }
+
+  public getSettings(): StudioSettings {
+    return this.cloneSettings();
+  }
+
+  public start(): void {
+    if (this.rafId !== null) return;
+    this.lastTs = 0;
+    this.frameAccum = 0;
+    const tick = (ts: number) => {
+      if (!this.lastTs) this.lastTs = ts;
+      const rawDt = (ts - this.lastTs) / 1000;
+      this.lastTs = ts;
+
+      // Real FPS limiter (30fps or 60fps for TikTok Live Studio CPU stability)
+      const minStep = this.settings.fpsTarget === 30 ? 1 / 30 : 0;
+      this.frameAccum += rawDt;
+      if (minStep > 0 && this.frameAccum < minStep * 0.92) {
+        this.rafId = requestAnimationFrame(tick);
+        return;
+      }
+      const dt = clampDt(this.frameAccum);
+      this.frameAccum = 0;
+
+      try {
+        this.update(dt);
+        renderArena(this.ctx, this.world);
+      } catch (err) {
+        console.error('Arena frame error:', err);
+      }
+      this.rafId = requestAnimationFrame(tick);
+    };
+    this.rafId = requestAnimationFrame(tick);
+  }
+
+  public destroy(): void {
+    if (this.rafId !== null) {
+      cancelAnimationFrame(this.rafId);
+      this.rafId = null;
+    }
+    for (const id of this.timers) {
+      window.clearTimeout(id);
+    }
+    this.timers = [];
+  }
+
+  public resize(width: number, height: number): void {
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const w = Math.max(240, width);
+    const h = Math.max(360, height);
+    const prevFloorY = this.world.floorY;
+    const newFloorY = h * 0.81;
+
+    this.world.w = w;
+    this.world.h = h;
+    this.world.floorY = newFloorY;
+    this.canvas.width = Math.round(w * dpr);
+    this.canvas.height = Math.round(h * dpr);
+    this.ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+    const dy = newFloorY - prevFloorY;
+    for (const f of [this.world.p1, this.world.p2]) {
+      f.y = Math.min(newFloorY, f.y + dy);
+      f.targetY = Math.min(newFloorY, f.targetY + dy);
+      f.x = Math.max(46, Math.min(w - 46, f.x));
+    }
+    this.world.camera.x = w * 0.5;
+    this.world.camera.y = h * 0.5;
+    this.world.camera.targetX = w * 0.5;
+    this.world.camera.targetY = h * 0.5;
+  }
+
+  public updateSettings(patch: Partial<StudioSettings>, persist = true): void {
+    this.settings = {
+      ...this.settings,
+      ...patch,
+      giftMappings: patch.giftMappings
+        ? patch.giftMappings.map((m) => ({ ...m }))
+        : this.settings.giftMappings.map((m) => ({ ...m })),
+    };
+    this.world.backgroundMode = this.settings.backgroundMode;
+    AudioFX.setBgmEnabled(this.settings.bgmEnabled);
+    AudioFX.setAnnouncerEnabled(this.settings.announcerEnabled);
+    if (patch.arenaMode && patch.arenaMode !== 'auto' && patch.arenaMode !== this.world.arenaTheme) {
+      this.world.arenaTheme = patch.arenaMode;
+      this.world.craters = [];
+      this.world.floorDamage = 0;
+      this.pushNotif(`ARENA: ${ARENA_META[patch.arenaMode].name.toUpperCase()}!`, '#0284c7');
+    }
+    this.likeGoal = {
+      ...this.likeGoal,
+      target: Math.max(10, Math.round(this.settings.likeGoalTarget || 100)),
+    };
+    if (persist) {
+      saveStudioSettings(this.settings);
+    }
+    this.onSettingsUpdate(this.cloneSettings());
+    this.emitHud();
+  }
+
+  public setBackgroundMode(mode: BackgroundMode, persist = true): void {
+    this.updateSettings({ backgroundMode: mode }, persist);
+  }
+
+  public setFpsTarget(fps: FpsTarget, persist = true): void {
+    this.updateSettings({ fpsTarget: fps }, persist);
+  }
+
+  public applyPreset(presetId: string): void {
+    const preset = STUDIO_PRESETS.find((p) => p.id === presetId);
+    if (!preset) return;
+    this.updateSettings({
+      activePresetId: preset.id,
+      likeGoalTarget: preset.likeGoalTarget,
+      fpsTarget: preset.fpsTarget,
+      defaultP1Name: preset.defaultP1Name,
+      defaultP2Name: preset.defaultP2Name,
+      giftMappings: preset.giftMappings.map((m) => ({ ...m })),
+    });
+    this.world.p1.name = preset.defaultP1Name;
+    this.world.p2.name = preset.defaultP2Name;
+    this.likeGoal = { current: 0, target: preset.likeGoalTarget, combosTriggered: this.likeGoal.combosTriggered };
+    this.pushNotif(`Preset: ${preset.name}`, '#0284c7');
+    this.emitHud();
+  }
+
+  public clearSavedData(): void {
+    clearAllStudioStorage();
+    this.settings = {
+      ...DEFAULT_STUDIO_SETTINGS,
+      giftMappings: DEFAULT_STUDIO_SETTINGS.giftMappings.map((m) => ({ ...m })),
+    };
+    AudioFX.setBgmEnabled(this.settings.bgmEnabled);
+    this.leaderboard = loadLeaderboard();
+    this.gifters = [];
+    this.votes = { p1: 0, p2: 0 };
+    this.likeGoal = { current: 0, target: this.settings.likeGoalTarget, combosTriggered: 0 };
+    this.world.backgroundMode = this.settings.backgroundMode;
+    this.world.arenaTheme = this.settings.arenaMode === 'auto' ? 'canyon' : this.settings.arenaMode;
+    this.world.floorDamage = 0;
+    this.world.koSlowMoTimer = 0;
+    this.world.craters = [];
+    this.onSettingsUpdate(this.cloneSettings());
+    this.pushNotif('Data & setting direset', '#475569');
+    this.emitHud();
+  }
+
+  public handleCanvasTap(relX: number): void {
+    AudioFX.unlock();
+    if (this.world.bossRaid && this.world.bossRaid.active && this.world.bossRaid.hp > 0) {
+      this.attackBossRaid('Host Tap', 75, 'melee');
+      return;
+    }
+    const { beamClash, koBanner, p1, p2, floorY } = this.world;
+    if (!beamClash || koBanner || beamClash.phase !== 'firing') return;
+
+    if (relX < 0.5) {
+      beamClash.ratio = pushBeamRatio(beamClash.ratio, 'p1', 0.085);
+      this.spawnSparks(p1.x + 42, floorY - 72, p1.style.spark, 10, 210, true);
+      this.spawnDust(p1.x, floorY, -1, 2);
+      this.spawnShockRing(p1.x + 42, floorY - 72, p1.style.spark, 18, 42, 3.2);
+    } else {
+      beamClash.ratio = pushBeamRatio(beamClash.ratio, 'p2', 0.085);
+      this.spawnSparks(p2.x - 42, floorY - 72, p2.style.spark, 10, 210, true);
+      this.spawnDust(p2.x, floorY, 1, 2);
+      this.spawnShockRing(p2.x - 42, floorY - 72, p2.style.spark, 18, 42, 3.2);
+    }
+    this.addTrauma(0.28);
+    this.emitHud();
+  }
+
+  public toggleMute(): boolean {
+    AudioFX.unlock();
+    AudioFX.setMuted(!AudioFX.muted);
+    return AudioFX.muted;
+  }
+
+  public isMuted(): boolean {
+    return AudioFX.muted;
+  }
+
+  private getActiveUsedStyles(): FighterStyleKey[] {
+    return [
+      this.world.p1.style.key,
+      this.world.p2.style.key,
+      ...Array.from(this.viewerStyles.values()),
+    ];
+  }
+
+  public joinViewer(rawName?: string, preferredSide?: FighterSide | 'auto'): void {
+    AudioFX.unlock();
+    const fallback = DEFAULT_NAMES[Math.floor(Math.random() * DEFAULT_NAMES.length)];
+    const candidate = rawName && rawName.trim() ? rawName : fallback;
+    const result = addChallengerToQueue(this.queue, candidate);
+    if (!result.added) return;
+
+    const userKey = result.added.toLowerCase();
+    const assignedSide: FighterSide =
+      preferredSide === 'p1' || preferredSide === 'p2'
+        ? preferredSide
+        : this.viewerTeams.get(userKey) ||
+          (!this.claimedSides.has('p1')
+            ? 'p1'
+            : !this.claimedSides.has('p2')
+              ? 'p2'
+              : this.votes.p1 <= this.votes.p2
+                ? 'p1'
+                : 'p2');
+    this.viewerTeams.set(userKey, assignedSide);
+
+    const fighter = assignedSide === 'p1' ? this.world.p1 : this.world.p2;
+    const otherFighter = assignedSide === 'p1' ? this.world.p2 : this.world.p1;
+
+    const prevAssigned = this.viewerStyles.get(userKey);
+    const assignedStyle: FighterStyleKey =
+      prevAssigned && prevAssigned !== otherFighter.style.key
+        ? prevAssigned
+        : pickStyleForViewer(result.added, otherFighter.style.key, this.getActiveUsedStyles());
+    this.viewerStyles.set(userKey, assignedStyle);
+
+    const hueShift =
+      this.viewerHueShifts.get(userKey) ??
+      pickHueShiftForViewer(result.added, this.viewerStyles.size);
+    this.viewerHueShifts.set(userKey, hueShift);
+
+    const tookRingSlot = !this.claimedSides.has(assignedSide) || fighter.name.toLowerCase() === userKey;
+    if (tookRingSlot) {
+      this.claimedSides.add(assignedSide);
+      fighter.name = result.added;
+      fighter.style = FIGHTER_STYLES[assignedStyle];
+      fighter.hueShift = hueShift;
+      // Only keep in queue if not immediately stepping into the ring
+      this.queue = ensureQueueSize(result.queue.slice(1), 6);
+    } else {
+      this.queue = result.queue;
+    }
+
+    this.spawnSparks(fighter.x, fighter.y - 68, fighter.style.spark, 14, 175, true);
+    this.spawnShockRing(fighter.x, this.world.floorY, fighter.style.spark, 58, 16, 2.8);
+    this.addFloatText(
+      fighter.x,
+      fighter.y - 238,
+      `${STYLE_DISPLAY_NAMES[assignedStyle].toUpperCase()} · ${result.added.toUpperCase()}!`,
+      fighter.style.spark,
+      15,
+    );
+    this.gainRage(fighter, 14, result.added);
+
+    const prevCmds = this.viewerCommandCounts.get(userKey) || 0;
+    this.showCommanderWelcome(result.added, assignedSide, fighter.name, assignedStyle, prevCmds);
+
+    // Automatic Spotlight if top gifter rejoins!
+    const top = getTopGifters(this.gifters, 1)[0];
+    if (top && top.name.toLowerCase() === userKey && top.coins >= 30) {
+      this.showSpotlight(top.name, top.coins, 'TOP GIFTER MASUK!');
+    }
+
+    this.pushNotif(
+      `${result.added} (${STYLE_DISPLAY_NAMES[assignedStyle]}) gabung!`,
+      assignedSide === 'p1' ? '#ea580c' : '#0284c7',
+    );
+    this.emitHud();
+  }
+
+  public castVote(side: FighterSide, user?: string): void {
+    this.votes = {
+      ...this.votes,
+      [side]: this.votes[side] + 1,
+    };
+    const fighter = side === 'p1' ? this.world.p1 : this.world.p2;
+    this.spawnSparks(fighter.x, fighter.y - 68, fighter.style.spark, 4, 95, true);
+    this.gainRage(fighter, 5, user || 'VOTE');
+    if (this.world.beamClash && this.world.beamClash.phase === 'firing') {
+      this.world.beamClash.ratio = pushBeamRatio(this.world.beamClash.ratio, side, 0.035);
+    }
+    if (user) {
+      this.pushNotif(`${user} vote ${fighter.name}!`, side === 'p1' ? '#c2410c' : '#0369a1');
+    }
+    this.emitHud();
+  }
+
+  public resetVotes(): void {
+    this.votes = { p1: 0, p2: 0 };
+    this.emitHud();
+  }
+
+  public addLikes(count: number, user?: string): void {
+    AudioFX.unlock();
+    const res = advanceLikeGoal(this.likeGoal, count);
+    this.likeGoal = res.next;
+    if (res.triggered) {
+      const side: FighterSide =
+        this.votes.p1 > this.votes.p2
+          ? 'p1'
+          : this.votes.p2 > this.votes.p1
+            ? 'p2'
+            : Math.random() < 0.5
+              ? 'p1'
+              : 'p2';
+      this.pushNotif(`LIKE GOAL ${res.next.target}! BONUS COMBO!`, '#e11d48');
+      this.triggerPowerUp(side, 'LIKE BONUS');
+      if (!this.world.beamClash && !this.world.ultimateSeq) {
+        this.triggerMidAirFlurry('LIKE COMBO');
+      }
+    } else if (user) {
+      this.pushNotif(`${user} +${count} Likes`, '#be123c');
+    }
+    this.emitHud();
+  }
+
+  public handleGiftByName(rawGift: string, user?: string, customCoins?: number, forcedTarget?: FighterSide): void {
+    AudioFX.unlock();
+    const cleanUser = (user || 'Penonton').trim().slice(0, 12) || 'Penonton';
+    const resolved = resolveGiftAction(this.settings.giftMappings, rawGift);
+    if (!resolved) {
+      this.pushNotif(`${cleanUser}: gift "${rawGift}"`, '#334155');
+      return;
+    }
+
+    const coins = typeof customCoins === 'number' && customCoins > 0 ? customCoins : resolved.coins;
+    this.gifters = recordGifterContribution(this.gifters, cleanUser, coins);
+    saveGifters(this.gifters);
+
+    if (this.world.bossRaid && this.world.bossRaid.active && this.world.bossRaid.hp > 0) {
+      const raidDmg = resolveGiftRaidDamage(coins);
+      this.attackBossRaid(cleanUser, raidDmg, 'ultimate');
+      this.pushNotif(`${cleanUser}: Gift -${raidDmg} DMG ke Boss!`, '#f59e0b');
+      this.emitHud();
+      return;
+    }
+
+    if (isTopGifter(this.gifters, cleanUser, coins)) {
+      this.showSpotlight(cleanUser, coins, `${resolved.label.toUpperCase()}!`);
+    }
+
+    const side: FighterSide =
+      forcedTarget ||
+      (resolved.target === 'auto'
+        ? this.world.p2.name.toLowerCase() === cleanUser.toLowerCase()
+          ? 'p2'
+          : Math.random() < 0.5
+            ? 'p1'
+            : 'p2'
+        : resolved.target);
+
+    this.dispatchGiftAction(resolved.action, side, cleanUser);
+    this.emitHud();
+  }
+
+  private dispatchGiftAction(action: GiftActionKey, side: FighterSide, sender: string): void {
+    switch (action) {
+      case 'heal':
+        this.triggerHeal(side, sender);
+        break;
+      case 'powerup':
+        this.triggerPowerUp(side, sender);
+        break;
+      case 'rush':
+        this.triggerRushCombo(side, sender);
+        break;
+      case 'vanish':
+        this.triggerInstantVanish(side, sender);
+        break;
+      case 'barrage':
+        this.triggerKiBarrage(side, sender);
+        break;
+      case 'flurry':
+        this.triggerMidAirFlurry(sender);
+        break;
+      case 'ultimate':
+        this.triggerUltimate(side, sender);
+        break;
+      case 'clash':
+        this.startBeamClash(sender);
+        break;
+    }
+  }
+
+  public simulateTopGifter(name: string, coins: number): void {
+    AudioFX.unlock();
+    this.gifters = recordGifterContribution(this.gifters, name, coins);
+    saveGifters(this.gifters);
+    this.showSpotlight(name, coins, 'TOP GIFTER MASUK!');
+    this.triggerPowerUp('p1', name);
+    this.emitHud();
+  }
+
+  public simulateChat(user: string, text: string): void {
+    AudioFX.unlock();
+    this.handleChatMessage(user, text);
+  }
+
+  public spawnArenaOrb(forcedKind?: 'senzu' | 'rage' | 'ki'): void {
+    if (this.world.koBanner) return;
+    if (this.world.orbPickups.length >= 2) return;
+    const roll = Math.random();
+    const kind: OrbPickup['kind'] =
+      forcedKind ?? (roll < 0.42 ? 'senzu' : roll < 0.78 ? 'rage' : 'ki');
+    const x = this.world.w * (0.24 + Math.random() * 0.52);
+    const y = this.world.floorY - 38;
+    this.world.orbPickups.push({
+      id: this.orbIdCounter++,
+      x,
+      y,
+      vy: 0,
+      kind,
+      life: 9.5,
+      maxLife: 9.5,
+      bobPhase: Math.random() * Math.PI * 2,
+    });
+    this.spawnShockRing(x, y, kind === 'senzu' ? '#34d399' : kind === 'rage' ? '#fb7185' : '#facc15', 34, 16, 2.4);
+  }
+
+  private resolveChatSide(userKey: string, requested: FighterSide | 'auto'): FighterSide {
+    if (requested === 'p1' || requested === 'p2') {
+      this.viewerTeams.set(userKey, requested);
+      return requested;
+    }
+    const remembered = this.viewerTeams.get(userKey);
+    if (remembered) return remembered;
+    if (this.votes.p1 > this.votes.p2) return 'p1';
+    if (this.votes.p2 > this.votes.p1) return 'p2';
+    return Math.random() < 0.5 ? 'p1' : 'p2';
+  }
+
+  private canRunChatAction(key: string, cooldownMs: number): boolean {
+    const now = performance.now();
+    const prev = this.lastChatActionAt[key] || 0;
+    if (now - prev < cooldownMs) return false;
+    this.lastChatActionAt[key] = now;
+    return true;
+  }
+
+  private bumpChatHype(sender: string): void {
+    const res = advanceChatHype(this.chatHype, 1);
+    this.chatHype = res.next;
+    if (res.triggered && !this.world.koBanner) {
+      this.pushNotif(`CHAT HYPE PENUH! DUEL BONUS!`, '#d97706');
+      this.spawnArenaOrb(Math.random() < 0.5 ? 'rage' : 'ki');
+      if (!this.world.beamClash && !this.world.ultimateSeq && !this.world.flurryClash) {
+        this.triggerMidAirFlurry(sender || 'CHAT HYPE');
+      }
+    }
+  }
+
+  private pushChatLog(
+    user: string,
+    text: string,
+    badge?: string,
+    color = '#94a3b8',
+    team?: FighterSide,
+    streak?: number,
+  ): void {
+    const id = this.chatIdCounter++;
+    this.chatLogs = [...this.chatLogs.slice(-3), { id, user, text, badge, color, team, streak }];
+    const tId = window.setTimeout(() => {
+      this.chatLogs = this.chatLogs.filter((item) => item.id !== id);
+      this.emitHud();
+    }, 14000);
+    this.timers.push(tId);
+  }
+
+  private handleChatMessage(rawUser: string, rawText: string): void {
+    const user = sanitizeViewerName(rawUser, 12) || 'Penonton';
+    const cleanText = String(rawText || '').replace(/[\r\n\t]+/g, ' ').trim().slice(0, 36);
+    if (!cleanText) return;
+
+    const userKey = user.toLowerCase();
+    const cmd = parseChatCommand(cleanText);
+
+    if (cmd.kind === 'none') {
+      this.pushChatLog(user, cleanText, undefined, '#94a3b8', this.viewerTeams.get(userKey));
+      this.emitHud();
+      return;
+    }
+
+    const streak = (this.viewerCommandCounts.get(userKey) || 0) + 1;
+    this.viewerCommandCounts.set(userKey, streak);
+
+    if (this.world.bossRaid && this.world.bossRaid.active && this.world.bossRaid.hp > 0) {
+      const raidDmg = resolveChatRaidDamage(cmd.kind);
+      this.attackBossRaid(user, raidDmg, cmd.kind === 'ultimate' ? 'ultimate' : 'ki');
+      this.pushChatLog(user, cleanText, `RAID -${raidDmg}`, '#f43f5e', undefined, streak);
+      this.bumpChatHype(user);
+      this.emitHud();
+      return;
+    }
+
+    if (cmd.kind === 'vote') {
+      this.viewerTeams.set(userKey, cmd.side);
+      const fighter = cmd.side === 'p1' ? this.world.p1 : this.world.p2;
+      this.pushChatLog(user, cleanText, `TIM ${cmd.side === 'p1' ? '1' : '2'}`, fighter.style.spark, cmd.side, streak);
+      this.castVote(cmd.side, user);
+      this.bumpChatHype(user);
+      this.emitHud();
+      return;
+    }
+
+    if (cmd.kind === 'join') {
+      const assigned = cmd.side === 'p1' || cmd.side === 'p2' ? cmd.side : this.viewerTeams.get(userKey);
+      this.pushChatLog(user, cleanText, 'GABUNG', '#38bdf8', assigned, streak);
+      this.joinViewer(user, cmd.side);
+      this.bumpChatHype(user);
+      this.emitHud();
+      return;
+    }
+
+    if (cmd.kind === 'flurry') {
+      this.pushChatLog(user, cleanText, 'CLASH!', '#c084fc', this.viewerTeams.get(userKey), streak);
+      if (this.canRunChatAction('flurry', 3600)) {
+        this.triggerMidAirFlurry(user);
+      }
+      this.bumpChatHype(user);
+      this.emitHud();
+      return;
+    }
+
+    const side = this.resolveChatSide(userKey, cmd.side);
+    const fighter = side === 'p1' ? this.world.p1 : this.world.p2;
+
+    if (cmd.kind === 'rage') {
+      this.pushChatLog(user, cleanText, 'MARAH!', '#fb7185', side, streak);
+      if (this.canRunChatAction(`rage:${side}`, 600)) {
+        this.gainRage(fighter, 28, user);
+        this.spawnSparks(fighter.x, fighter.y - 68, '#fb7185', 10, 175, true);
+        this.addFloatText(fighter.x, fighter.y - 236, `AMUK! - ${user}`, '#fda4af', 15);
+        this.pushNotif(`${user} bikin ${fighter.name} marah!`, '#e11d48');
+      }
+      this.bumpChatHype(user);
+      this.emitHud();
+      return;
+    }
+
+    if (cmd.kind === 'attack') {
+      this.pushChatLog(user, cleanText, 'SERANG', '#fb923c', side, streak);
+      if (this.canRunChatAction('attack', 800)) {
+        this.triggerRushCombo(side, user);
+        this.gainRage(fighter, 8, user);
+        this.addFloatText(fighter.x, fighter.y - 236, `GAS! - ${user}`, '#fdba74', 15);
+      }
+      this.bumpChatHype(user);
+      this.emitHud();
+      return;
+    }
+
+    if (cmd.kind === 'kiblast') {
+      this.pushChatLog(user, cleanText, 'TEMBAK', '#38bdf8', side, streak);
+      if (this.canRunChatAction('kiblast', 750)) {
+        if (!this.world.koBanner && !this.world.beamClash && !this.world.ultimateSeq && !this.world.flurryClash) {
+          this.triggerKiBarrage(side, user);
+        } else {
+          this.spawnKiOrb(fighter, fighter.x + fighter.facing * 32, fighter.y - 62, fighter.facing * 420, 0, 22, false);
+        }
+        this.addFloatText(fighter.x, fighter.y - 236, `TEMBAK! - ${user}`, '#7dd3fc', 15);
+      }
+      this.bumpChatHype(user);
+      this.emitHud();
+      return;
+    }
+
+    if (cmd.kind === 'heal') {
+      this.pushChatLog(user, cleanText, '+90 HP', '#34d399', side, streak);
+      if (this.canRunChatAction(`heal:${side}`, 1400) && !this.world.koBanner) {
+        fighter.hp = Math.min(fighter.maxHp, fighter.hp + 90);
+        this.spawnShockRing(fighter.x, this.world.floorY, '#34d399', 64, 18, 2.8);
+        this.spawnSparks(fighter.x, fighter.y - 62, '#6ee7b7', 12, 145, true);
+        this.addFloatText(fighter.x, fighter.y - 236, `+90 HP · ${user}`, '#6ee7b7', 16);
+        AudioFX.heal();
+        this.pushNotif(`${user} sembuhkan ${fighter.name}!`, '#059669');
+      }
+      this.bumpChatHype(user);
+      this.emitHud();
+      return;
+    }
+
+    if (cmd.kind === 'ultimate') {
+      this.pushChatLog(user, cleanText, 'ULT!', '#facc15', side, streak);
+      if (this.canRunChatAction('ultimate', 5500) && !this.world.koBanner && !this.world.beamClash) {
+        this.triggerUltimate(side, user);
+      } else {
+        this.gainRage(fighter, 22, user);
+        this.addFloatText(fighter.x, fighter.y - 236, `CHARGING! - ${user}`, '#fde047', 15);
+      }
+      this.bumpChatHype(user);
+      this.emitHud();
+      return;
+    }
+  }
+
+  private gainRage(f: Fighter, amount: number, reason?: string): void {
+    if (this.world.koBanner || f.state === 'ko') return;
+    if (isFighterEnraged(f)) return;
+    f.rage = clampRage(f.rage + amount);
+    if (f.rage >= 100) {
+      this.triggerPowerUp(f.side, reason || 'AMUKAN');
+    }
+  }
+
+  public handleIncomingPayload(raw: unknown): void {
+    const evt = parseIncomingEvent(raw);
+    if (!evt) return;
+    if (evt.type === 'join') {
+      this.joinViewer(evt.user);
+      return;
+    }
+    if (evt.type === 'like') {
+      this.addLikes(evt.count, evt.user);
+      return;
+    }
+    if (evt.type === 'chat') {
+      this.handleChatMessage(evt.user, evt.text);
+      return;
+    }
+    this.handleGiftByName(evt.gift, evt.user, evt.coins, evt.target);
+  }
+
+  public resetArena(): void {
+    AudioFX.unlock();
+    this.queue = ensureQueueSize(this.queue, 6);
+    this.claimedSides.clear();
+    const nextTheme = pickNextArenaTheme(this.world.arenaTheme, this.settings.arenaMode);
+    const name1 = this.settings.defaultP1Name || this.queue.shift() || 'Kairo';
+    const name2 = this.settings.defaultP2Name || this.queue.shift() || 'Freya';
+    const style1 = ALL_STYLE_KEYS[Math.floor(Math.random() * ALL_STYLE_KEYS.length)];
+    const style2 = pickStyleForViewer(name2, style1, [style1]);
+    const { w, floorY } = this.world;
+    this.world.arenaTheme = nextTheme;
+    this.world.floorDamage = 0;
+    this.world.koSlowMoTimer = 0;
+    this.world.p1 = makeFighter('p1', name1, 0, style1, w, floorY);
+    this.world.p2 = makeFighter('p2', name2, 0, style2, w, floorY);
+    this.world.koBanner = null;
+    this.world.transformSeq = null;
+    this.world.beamClash = null;
+    this.world.ultimateSeq = null;
+    this.world.flurryClash = null;
+    this.world.kiOrbs = [];
+    this.world.orbPickups = [];
+    this.world.smearArcs = [];
+    this.world.impactStars = [];
+    this.world.sparks = [];
+    this.world.dustClouds = [];
+    this.world.shockRings = [];
+    this.world.lightningArcs = [];
+    this.world.afterimages = [];
+    this.world.rocks = [];
+    this.world.craters = [];
+    this.world.floatTexts = [];
+    this.world.hitstop = 0;
+    this.world.impactFlash = 0;
+    this.world.speedLineAlpha = 0;
+    this.world.camera.trauma = 0;
+    this.votes = { p1: 0, p2: 0 };
+    this.pushNotif(`${name1} vs ${name2} · ${ARENA_META[nextTheme].name}!`, '#334155');
+    this.emitHud();
+  }
+
+  public cycleFighterStyle(side: FighterSide): void {
+    const f = side === 'p1' ? this.world.p1 : this.world.p2;
+    const nextIdx = (ALL_STYLE_KEYS.indexOf(f.style.key) + 1) % ALL_STYLE_KEYS.length;
+    const nextKey = ALL_STYLE_KEYS[nextIdx];
+    f.style = FIGHTER_STYLES[nextKey];
+    this.viewerStyles.set(f.name.toLowerCase(), nextKey);
+    this.pushNotif(`${f.name}: ${STYLE_DISPLAY_NAMES[nextKey]} (${ULTIMATE_MOVES[nextKey].shortLabel})`, '#334155');
+    this.emitHud();
+  }
+
+  public triggerHeal(side: FighterSide, sender?: string): void {
+    AudioFX.unlock();
+    if (this.world.koBanner) return;
+    const f = side === 'p1' ? this.world.p1 : this.world.p2;
+    f.hp = Math.min(f.maxHp, f.hp + 250);
+    f.squashX = 0.85;
+    f.squashY = 1.18;
+    this.spawnShockRing(f.x, this.world.floorY, '#34d399', 86, 22, 3.6);
+    this.spawnSparks(f.x, f.y - 62, '#6ee7b7', 20, 175, true);
+    this.addFloatText(f.x, f.y - 236, '+250 HP', '#6ee7b7', 20);
+    AudioFX.heal();
+    this.pushNotif(`${sender || f.name} +250 HP`, '#059669');
+    this.emitHud();
+  }
+
+  public triggerPowerUp(side: FighterSide, sender?: string): void {
+    AudioFX.unlock();
+    if (this.world.koBanner) return;
+    const f = side === 'p1' ? this.world.p1 : this.world.p2;
+    const form = SUPER_FORMS[f.style.key];
+
+    f.rage = 0;
+    f.powerTimer = 10.5;
+    f.transformFlash = 0.72;
+    f.auraScale = 1.9;
+    f.squashX = 1.26;
+    f.squashY = 0.78;
+    if (!this.world.beamClash && !this.world.ultimateSeq && !this.world.flurryClash && f.state !== 'ko') {
+      f.action = null;
+      f.state = 'transform';
+      f.stateTimer = 0.72;
+    }
+
+    this.world.transformSeq = {
+      side,
+      styleKey: f.style.key,
+      fighterName: f.name,
+      formName: form.formName,
+      color: form.color,
+      timer: 1.55,
+      maxTimer: 1.55,
+    };
+
+    this.world.impactFlash = Math.max(this.world.impactFlash, 0.085);
+    this.world.impactFlashInvert = false;
+    this.world.speedLineAlpha = Math.max(this.world.speedLineAlpha, 0.65);
+    this.spawnShockRing(f.x, this.world.floorY, form.color, 146, 36, 4.8);
+    this.spawnLightning(f.x, f.y - 68, form.color, 92);
+    this.spawnLightning(f.x, f.y - 76, '#ffffff', 76);
+    this.spawnSparks(f.x, f.y - 62, form.color, 34, 300, true);
+    this.spawnLevitatingRocks(f.x, 9);
+    this.addCrater(f.x, 72);
+    this.addFloatText(f.x, f.y - 246, `${form.formName}!`, form.color, 22);
+    this.addTrauma(0.68);
+    AudioFX.transform();
+    AudioFX.announce('super', form.formName);
+    this.pushNotif(`${sender ? sender + ': ' : ''}${f.name} -> ${form.formName}!`, '#d97706');
+
+    if (this.world.beamClash && this.world.beamClash.phase === 'firing') {
+      this.world.beamClash.ratio = pushBeamRatio(this.world.beamClash.ratio, side, 0.14);
+    }
+    this.emitHud();
+  }
+
+  public triggerUltimate(side: FighterSide, sender?: string): void {
+    AudioFX.unlock();
+    if (this.world.koBanner || this.world.beamClash) return;
+    const { w, floorY, p1, p2 } = this.world;
+    const caster = side === 'p1' ? p1 : p2;
+    const target = side === 'p1' ? p2 : p1;
+    const meta = ULTIMATE_MOVES[caster.style.key];
+
+    this.world.flurryClash = null;
+    this.world.kiOrbs = [];
+
+    caster.x = side === 'p1' ? w * 0.18 : w * 0.82;
+    caster.y = floorY;
+    caster.vx = 0;
+    caster.vy = 0;
+    caster.facing = side === 'p1' ? 1 : -1;
+    caster.action = null;
+    caster.state = 'ultimateCharge';
+    caster.powerTimer = Math.max(caster.powerTimer, 4.0);
+
+    target.x = side === 'p1' ? w * 0.78 : w * 0.22;
+    target.y = floorY;
+    target.vx = 0;
+    target.vy = 0;
+    target.facing = side === 'p1' ? -1 : 1;
+    target.action = null;
+    target.state = 'idle';
+
+    this.world.ultimateSeq = {
+      side,
+      styleKey: caster.style.key,
+      moveName: meta.name,
+      phase: 'charge',
+      timer: 0.65,
+      maxTimer: 0.65,
+      hitDone: false,
+      ringCd: 0,
+      sphereX: caster.x + caster.facing * 20,
+      sphereY: caster.y - 148,
+    };
+
+    this.spawnLevitatingRocks(caster.x, 7);
+    AudioFX.chargeBeam();
+    AudioFX.announce('ultimate', meta.name);
+    this.pushNotif(`${sender || caster.name}: ${meta.name}!`, meta.color);
+    this.emitHud();
+  }
+
+  public triggerInstantVanish(side: FighterSide, sender?: string): void {
+    AudioFX.unlock();
+    if (this.world.koBanner || this.world.beamClash || this.world.ultimateSeq || this.world.flurryClash) return;
+    const f = side === 'p1' ? this.world.p1 : this.world.p2;
+    const opp = side === 'p1' ? this.world.p2 : this.world.p1;
+    this.spawnAfterimage(f, 0.72);
+    this.spawnShockRing(f.x, f.y - 52, f.style.spark, 44, 44, 3);
+    f.vanishFlash = 0.14;
+
+    const destX = Math.max(52, Math.min(this.world.w - 52, opp.x - opp.facing * 68));
+    const destY = Math.max(this.world.h * 0.42, opp.y - (opp.y < this.world.floorY - 25 ? 10 : 54));
+    f.x = destX;
+    f.y = destY;
+    f.targetY = destY;
+    f.isAirborne = destY < this.world.floorY - 8;
+    f.vy = -45;
+    f.facing = opp.x >= f.x ? 1 : -1;
+    f.vanishFlash = 0.14;
+    this.spawnAfterimage(f, 0.55);
+    this.spawnShockRing(f.x, f.y - 52, f.style.spark, 48, 48, 3);
+    AudioFX.vanish();
+
+    const vanishMoves = ['axeKick', 'uppercut', 'meteorHook', 'dropkick'] as const;
+    const move = vanishMoves[Math.floor(Math.random() * vanishMoves.length)];
+    f.action = { type: move, phase: 'anticipation', timer: 0.055, step: 0, maxSteps: 1, hitDone: false };
+    f.lastActionType = move;
+    this.pushNotif(`${sender || f.name} Z-VANISH!`, '#0284c7');
+  }
+
+  public triggerRushCombo(side: FighterSide, sender?: string): void {
+    AudioFX.unlock();
+    if (this.world.koBanner || this.world.beamClash || this.world.ultimateSeq || this.world.flurryClash) return;
+    const f = side === 'p1' ? this.world.p1 : this.world.p2;
+    const opp = side === 'p1' ? this.world.p2 : this.world.p1;
+    this.spawnAfterimage(f, 0.62);
+    f.x = Math.max(54, Math.min(this.world.w - 54, opp.x - opp.facing * 66));
+    f.facing = opp.x >= f.x ? 1 : -1;
+    f.action = { type: 'rush', phase: 'anticipation', timer: 0.045, step: 0, maxSteps: 4, hitDone: false };
+    f.lastActionType = 'rush';
+    AudioFX.whoosh();
+    this.pushNotif(`${sender || f.name} RUSH COMBO!`, '#ea580c');
+  }
+
+  public triggerKiBarrage(side: FighterSide, sender?: string): void {
+    AudioFX.unlock();
+    if (this.world.koBanner || this.world.beamClash || this.world.ultimateSeq || this.world.flurryClash) return;
+    const f = side === 'p1' ? this.world.p1 : this.world.p2;
+    f.action = { type: 'barrage', phase: 'anticipation', timer: 0.05, step: 0, maxSteps: 4, hitDone: false };
+    f.vx = -f.facing * 120;
+    f.vy = -165;
+    f.isAirborne = true;
+    this.pushNotif(`${sender || f.name} KI BARRAGE!`, '#0369a1');
+  }
+
+  public triggerMidAirFlurry(sender?: string): void {
+    AudioFX.unlock();
+    if (this.world.koBanner || this.world.beamClash || this.world.ultimateSeq || this.world.flurryClash) return;
+    const { w, floorY, p1, p2 } = this.world;
+    const cx = w * 0.5;
+    const cy = floorY - 125;
+    this.spawnAfterimage(p1, 0.65);
+    this.spawnAfterimage(p2, 0.65);
+    p1.x = cx - 24;
+    p2.x = cx + 24;
+    p1.y = cy;
+    p2.y = cy;
+    p1.vx = 0;
+    p1.vy = 0;
+    p2.vx = 0;
+    p2.vy = 0;
+    p1.facing = 1;
+    p2.facing = -1;
+    p1.action = null;
+    p2.action = null;
+    p1.state = 'flurry';
+    p2.state = 'flurry';
+    this.world.flurryClash = { x: cx, y: cy, timer: 1.35, hitCd: 0.05, hits: 0 };
+    AudioFX.vanish();
+    this.pushNotif(`${sender ? sender + ': ' : ''}CLASH FLURRY!`, '#7c3aed');
+    this.emitHud();
+  }
+
+  public startBeamClash(sender?: string): void {
+    AudioFX.unlock();
+    if (this.world.koBanner) return;
+    const { w, floorY, p1, p2 } = this.world;
+    this.world.flurryClash = null;
+    this.world.ultimateSeq = null;
+    this.world.kiOrbs = [];
+
+    p1.x = w * 0.17;
+    p1.y = floorY;
+    p1.vx = 0;
+    p1.vy = 0;
+    p1.facing = 1;
+    p1.action = null;
+    p1.state = 'beamCharge';
+    p1.powerTimer = Math.max(p1.powerTimer, 5.4);
+
+    p2.x = w * 0.83;
+    p2.y = floorY;
+    p2.vx = 0;
+    p2.vy = 0;
+    p2.facing = -1;
+    p2.action = null;
+    p2.state = 'beamCharge';
+    p2.powerTimer = Math.max(p2.powerTimer, 5.4);
+
+    this.world.beamClash = {
+      phase: 'charge',
+      chargeTimer: 0.58,
+      timer: 4.6,
+      ratio: 0.5,
+      ringCd: 0,
+      debrisCd: 0,
+    };
+    this.spawnLevitatingRocks(p1.x, 5);
+    this.spawnLevitatingRocks(p2.x, 5);
+    AudioFX.chargeBeam();
+    AudioFX.announce('beam_clash');
+    this.pushNotif(`${sender ? sender + ': ' : ''}BEAM CLASH!`, '#d97706');
+    this.emitHud();
+  }
+
+  private showSpotlight(name: string, coins: number, label: string): void {
+    const id = this.spotlightIdCounter++;
+    this.spotlight = { id, name, coins, label };
+    const tId = window.setTimeout(() => {
+      if (this.spotlight && this.spotlight.id === id) {
+        this.spotlight = null;
+        this.emitHud();
+      }
+    }, 3400);
+    this.timers.push(tId);
+  }
+
+  private showCommanderWelcome(
+    user: string,
+    side: FighterSide,
+    fighterName: string,
+    styleKey: FighterStyleKey,
+    commandCount: number,
+  ): void {
+    const id = this.welcomeIdCounter++;
+    this.commanderWelcome = { id, user, side, fighterName, styleKey, commandCount };
+    const tId = window.setTimeout(() => {
+      if (this.commanderWelcome && this.commanderWelcome.id === id) {
+        this.commanderWelcome = null;
+        this.emitHud();
+      }
+    }, 3400);
+    this.timers.push(tId);
+  }
+
+  private pushNotif(text: string, bg: string): void {
+    const id = this.notifIdCounter++;
+    this.notifs = [...this.notifs.slice(-2), { id, text, bg }];
+    const tId = window.setTimeout(() => {
+      this.notifs = this.notifs.filter((n) => n.id !== id);
+      this.emitHud();
+    }, 2600);
+    this.timers.push(tId);
+  }
+
+  private emitHud(): void {
+    const { beamClash, ultimateSeq, transformSeq, p1, p2, koBanner } = this.world;
+    this.onHudUpdate({
+      queue: this.queue.slice(),
+      leaderboard: getTopLeaderboard(this.leaderboard, 4),
+      topGifters: getTopGifters(this.gifters, 3),
+      notifs: this.notifs.slice(),
+      chatLogs: this.chatLogs.slice(),
+      spotlight: this.spotlight,
+      commanderWelcome: this.commanderWelcome,
+      transformCutin: transformSeq ? { ...transformSeq } : null,
+      votes: { ...this.votes },
+      likeGoal: { ...this.likeGoal },
+      chatHype: { ...this.chatHype },
+      beamActive: Boolean(beamClash),
+      beamPhase: beamClash ? beamClash.phase : 'none',
+      beamRatio: beamClash ? beamClash.ratio : 0.5,
+      flurryActive: Boolean(this.world.flurryClash),
+      ultimateActive: Boolean(ultimateSeq),
+      ultimateLabel: ultimateSeq ? ultimateSeq.moveName : null,
+      p1Name: p1.name,
+      p2Name: p2.name,
+      p1Style: p1.style.key,
+      p2Style: p2.style.key,
+      p1Hp: Math.ceil(p1.hp),
+      p2Hp: Math.ceil(p2.hp),
+      p1Rage: Math.round(p1.rage),
+      p2Rage: Math.round(p2.rage),
+      p1Super: isFighterEnraged(p1),
+      p2Super: isFighterEnraged(p2),
+      p1Combo: p1.comboCount,
+      p2Combo: p2.comboCount,
+      p1Wins: p1.wins,
+      p2Wins: p2.wins,
+      arenaTheme: this.world.arenaTheme,
+      floorDamage: Math.round(this.world.floorDamage),
+      bossRaid: this.world.bossRaid
+        ? {
+            active: this.world.bossRaid.active,
+            name: this.world.bossRaid.name,
+            title: this.world.bossRaid.title,
+            hp: Math.ceil(this.world.bossRaid.hp),
+            maxHp: this.world.bossRaid.maxHp,
+            phase: this.world.bossRaid.phase,
+            timer: Math.ceil(this.world.bossRaid.timer),
+            topRaiders: this.world.bossRaid.topRaiders.slice(),
+            mvpName: this.world.bossRaid.mvpName,
+            mvpDamage: this.world.bossRaid.mvpDamage,
+            victory: this.world.bossRaid.victoryTimer > 0,
+          }
+        : null,
+      winnerText: koBanner ? koBanner.text : null,
+    });
+  }
+
+  private addTrauma(amount: number): void {
+    this.world.camera.trauma = Math.min(1, this.world.camera.trauma + amount);
+  }
+
+  private addCrater(x: number, width: number, damageAmount = 14): void {
+    this.world.craters.push({ x, width, alpha: 0.9, seed: Math.random() * Math.PI });
+    if (this.world.craters.length > 6) this.world.craters.shift();
+    this.world.floorDamage = advanceFloorDamage(this.world.floorDamage, damageAmount);
+  }
+
+  private spawnShockRing(x: number, y: number, color: string, maxRx: number, maxRy: number, lineWidth = 3.2): void {
+    this.world.shockRings.push({
+      x,
+      y,
+      color,
+      rx: 8,
+      ry: 4,
+      maxRx,
+      maxRy,
+      life: 0.42,
+      maxLife: 0.42,
+      lineWidth,
+    });
+    if (this.world.shockRings.length > 20) this.world.shockRings.shift();
+  }
+
+  private spawnImpactStar(x: number, y: number, color: string, outerR: number, points = 9): void {
+    this.world.impactStars.push({
+      x,
+      y,
+      outerR,
+      points,
+      rot: Math.random() * Math.PI,
+      color,
+      life: 0.16,
+      maxLife: 0.16,
+    });
+    if (this.world.impactStars.length > 10) this.world.impactStars.shift();
+  }
+
+  private spawnSmear(
+    x: number,
+    y: number,
+    facing: 1 | -1,
+    color: string,
+    angle = 0,
+    radius = 54,
+    sweep = Math.PI * 0.85,
+  ): void {
+    this.world.smearArcs.push({
+      x,
+      y,
+      angle,
+      facing,
+      radius,
+      sweep,
+      color,
+      life: 0.2,
+      maxLife: 0.2,
+    });
+    if (this.world.smearArcs.length > 14) this.world.smearArcs.shift();
+  }
+
+  private spawnSparks(x: number, y: number, color: string, count: number, speed: number, streak = false): void {
+    for (let i = 0; i < count; i++) {
+      const a = Math.random() * Math.PI * 2;
+      const s = (0.35 + Math.random() * 0.85) * speed;
+      this.world.sparks.push({
+        x,
+        y,
+        vx: Math.cos(a) * s,
+        vy: Math.sin(a) * s - 40,
+        r: streak ? 2 + Math.random() * 2.2 : 1.8 + Math.random() * 2.8,
+        color,
+        life: 0.28 + Math.random() * 0.26,
+        maxLife: 0.54,
+        streak,
+      });
+    }
+    if (this.world.sparks.length > 120) {
+      this.world.sparks.splice(0, this.world.sparks.length - 120);
+    }
+  }
+
+  private spawnDust(x: number, y: number, dir: number, count: number): void {
+    const theme = ARENA_META[this.world.arenaTheme];
+    for (let i = 0; i < count; i++) {
+      this.world.dustClouds.push({
+        x: x + (Math.random() - 0.5) * 22,
+        y: y - 4,
+        vx: dir * (55 + Math.random() * 95),
+        vy: -14 - Math.random() * 30,
+        r: 7 + Math.random() * 9,
+        life: 0.4 + Math.random() * 0.24,
+        maxLife: 0.64,
+        color: i % 2 === 0 ? theme.dustColor : theme.rockColor,
+      });
+    }
+    if (this.world.dustClouds.length > 36) {
+      this.world.dustClouds.splice(0, this.world.dustClouds.length - 36);
+    }
+  }
+
+  private spawnLevitatingRocks(centerX: number, count: number): void {
+    const theme = ARENA_META[this.world.arenaTheme];
+    for (let i = 0; i < count; i++) {
+      this.world.rocks.push({
+        x: centerX + (Math.random() - 0.5) * 110,
+        y: this.world.floorY + 2,
+        vx: (Math.random() - 0.5) * 24,
+        vy: -52 - Math.random() * 68,
+        size: 3.5 + Math.random() * 5.2,
+        rot: Math.random() * Math.PI,
+        vRot: (Math.random() - 0.5) * 4.5,
+        color: theme.rockColor,
+        shade: theme.rockShade,
+        life: 0.85 + Math.random() * 0.55,
+        maxLife: 1.4,
+        floating: true,
+      });
+    }
+    if (this.world.rocks.length > 30) {
+      this.world.rocks.splice(0, this.world.rocks.length - 30);
+    }
+  }
+
+  private spawnExplosionRocks(x: number, y: number, count: number): void {
+    const theme = ARENA_META[this.world.arenaTheme];
+    for (let i = 0; i < count; i++) {
+      const a = -Math.PI * (0.15 + Math.random() * 0.7);
+      const s = 130 + Math.random() * 190;
+      this.world.rocks.push({
+        x: x + (Math.random() - 0.5) * 24,
+        y,
+        vx: Math.cos(a) * s,
+        vy: Math.sin(a) * s,
+        size: 3.5 + Math.random() * 4.5,
+        rot: Math.random() * Math.PI,
+        vRot: (Math.random() - 0.5) * 12,
+        color: theme.rockColor,
+        shade: theme.rockShade,
+        life: 0.75 + Math.random() * 0.35,
+        maxLife: 1.1,
+        floating: false,
+      });
+    }
+    if (this.world.rocks.length > 30) {
+      this.world.rocks.splice(0, this.world.rocks.length - 30);
+    }
+  }
+
+  private spawnLightning(x: number, y: number, color: string, radius: number): void {
+    const pts = [];
+    let cx = x + (Math.random() - 0.5) * radius * 0.85;
+    let cy = y - radius * 0.85;
+    pts.push({ x: cx, y: cy });
+    for (let i = 1; i <= 5; i++) {
+      cx += (Math.random() - 0.5) * 34;
+      cy += (radius * 1.38) / 5;
+      pts.push({ x: cx, y: cy });
+    }
+    this.world.lightningArcs.push({ pts, color, life: 0.14, maxLife: 0.14 });
+    if (this.world.lightningArcs.length > 10) this.world.lightningArcs.shift();
+  }
+
+  private spawnAfterimage(f: Fighter, alpha: number): void {
+    this.world.afterimages.push({
+      x: f.x,
+      y: f.y,
+      facing: f.facing,
+      torsoTilt: f.torsoTilt,
+      headTilt: f.headTilt,
+      joints: { ...f.joints },
+      style: f.style,
+      pose: resolveSpritePose(f),
+      hueShift: f.hueShift,
+      powered: f.powerTimer > 0,
+      life: 0.24,
+      maxLife: 0.24,
+      alpha,
+    });
+    if (this.world.afterimages.length > 16) this.world.afterimages.shift();
+  }
+
+  private addFloatText(x: number, y: number, text: string, color: string, size = 18): void {
+    this.world.floatTexts.push({
+      x,
+      y,
+      text,
+      color,
+      size,
+      scale: 1.48,
+      vy: -68,
+      life: 0.86,
+      maxLife: 0.86,
+    });
+    if (this.world.floatTexts.length > 14) this.world.floatTexts.shift();
+  }
+
+  private applyHit(
+    target: Fighter,
+    baseAmount: number,
+    attacker: Fighter,
+    isCrit: boolean,
+    cx?: number,
+    cy?: number,
+    knockVx?: number,
+    knockVy?: number,
+  ): void {
+    if (this.world.koBanner || target.state === 'ko') return;
+    const dmg = computeDamage(baseAmount, attacker.powerTimer > 0, isCrit);
+    target.hp = Math.max(0, target.hp - dmg);
+    target.hitFlash = 0.14;
+    target.action = null;
+    target.state = 'hurt';
+    target.stateTimer = isCrit ? 0.36 : 0.22;
+
+    const dir = target.x >= attacker.x ? 1 : -1;
+    target.vx = dir * (knockVx ?? (isCrit ? 290 : 145));
+    target.vy = knockVy ?? (isCrit ? -185 : -55);
+    target.isAirborne = target.vy < -90 || target.y < this.world.floorY - 8;
+    target.squashX = 0.78;
+    target.squashY = 1.24;
+
+    const hx = typeof cx === 'number' ? cx : (attacker.x + target.x) * 0.5;
+    const hy = typeof cy === 'number' ? cy : target.y - 58;
+    this.spawnSparks(hx, hy, isCrit ? '#fde047' : attacker.style.spark, isCrit ? 20 : 10, isCrit ? 275 : 175, true);
+    this.spawnShockRing(hx, hy, isCrit ? '#ffffff' : attacker.style.spark, isCrit ? 64 : 32, isCrit ? 64 : 32, 3.6);
+    this.spawnImpactStar(hx, hy, isCrit ? '#fde047' : attacker.style.spark, isCrit ? 48 : 26, isCrit ? 11 : 7);
+    this.spawnDust(target.x, this.world.floorY, -dir, isCrit ? 4 : 2);
+    this.addFloatText(
+      target.x + (Math.random() - 0.5) * 18,
+      target.y - 242,
+      isCrit ? `CRIT -${dmg}` : `-${dmg}`,
+      isCrit ? '#fde047' : '#ffffff',
+      isCrit ? 22 : 18,
+    );
+
+    if (isCrit) {
+      this.world.hitstop = 0.055;
+      this.world.impactFlash = 0.075;
+      this.world.impactFlashInvert = true;
+      this.world.floorDamage = advanceFloorDamage(this.world.floorDamage, 5);
+      this.addTrauma(0.68);
+      this.spawnExplosionRocks(hx, Math.min(this.world.floorY, hy + 20), 4);
+      target.comboCount = 0;
+      target.comboTimer = 0;
+    } else {
+      this.addTrauma(0.24);
+    }
+
+    attacker.comboCount += 1;
+    attacker.comboTimer = 2.6;
+    AudioFX.hit(isCrit);
+
+    if (target.hp <= 0) {
+      this.handleKO(attacker);
+    } else {
+      this.gainRage(attacker, isCrit ? 11 : 7, attacker.name);
+      this.gainRage(target, isCrit ? 18 : 12, target.name);
+    }
+    this.emitHud();
+  }
+
+  private handleKO(winner: Fighter): void {
+    if (this.world.koBanner) return;
+    const loser = winner.side === 'p1' ? this.world.p2 : this.world.p1;
+    loser.action = null;
+    loser.state = 'ko';
+    loser.vx = -loser.facing * 310;
+    loser.vy = -260;
+
+    winner.action = null;
+    winner.state = 'win';
+    winner.wins += 1;
+    this.leaderboard = recordLeaderboardWin(this.leaderboard, winner.name);
+    saveLeaderboard(this.leaderboard);
+
+    this.world.beamClash = null;
+    this.world.ultimateSeq = null;
+    this.world.flurryClash = null;
+
+    this.spawnShockRing(loser.x, loser.y - 54, winner.style.spark, 130, 130, 5);
+    this.spawnImpactStar(loser.x, loser.y - 54, '#ffffff', 72, 12);
+    this.spawnSparks(loser.x, loser.y - 54, winner.style.spark, 34, 320, true);
+    this.spawnExplosionRocks(loser.x, this.world.floorY, 8);
+    this.addCrater(loser.x, 92, 26);
+
+    this.world.koSlowMoTimer = 0.95;
+    this.world.koZoomFocusX = Math.max(80, Math.min(this.world.w - 80, (winner.x + loser.x) * 0.5));
+    this.world.koZoomFocusY = Math.min(this.world.floorY - 40, Math.max(180, (winner.y + loser.y) * 0.5 - 32));
+    this.world.hitstop = 0.085;
+    this.world.impactFlash = 0.14;
+    this.world.impactFlashInvert = true;
+    this.addTrauma(1.0);
+    AudioFX.koSlowMoBoom();
+    AudioFX.impactBoom();
+    AudioFX.announce('ko', winner.name);
+    AudioFX.winFanfare();
+
+    this.world.koBanner = {
+      text: `${winner.name} WINS!`,
+      slide: 0,
+      timer: 2.5,
+      winnerSide: winner.side,
+    };
+    this.pushNotif(`${winner.name} WINS! (${winner.wins} streak)`, '#d97706');
+    this.emitHud();
+  }
+
+  private nextMatch(): void {
+    this.queue = ensureQueueSize(this.queue, 6);
+    const nextName = this.queue.shift() || 'Raka';
+    const nextKey = nextName.toLowerCase();
+    const { w, floorY, koBanner } = this.world;
+    const loserSide: FighterSide = koBanner && koBanner.winnerSide === 'p1' ? 'p2' : 'p1';
+    const survivor = loserSide === 'p2' ? this.world.p1 : this.world.p2;
+
+    const existingStyle = this.viewerStyles.get(nextKey);
+    const nextStyle: FighterStyleKey =
+      existingStyle && existingStyle !== survivor.style.key
+        ? existingStyle
+        : pickStyleForViewer(nextName, survivor.style.key, [survivor.style.key]);
+    this.viewerStyles.set(nextKey, nextStyle);
+    const nextHueShift = this.viewerHueShifts.get(nextKey) ?? 0;
+
+    if (this.viewerTeams.has(nextKey)) {
+      this.claimedSides.add(loserSide);
+    } else {
+      this.claimedSides.delete(loserSide);
+    }
+
+    if (loserSide === 'p2') {
+      this.world.p1.hp = Math.min(this.world.p1.maxHp, this.world.p1.hp + 300);
+      this.world.p1.displayHp = this.world.p1.hp;
+      this.world.p1.state = 'idle';
+      this.world.p1.action = null;
+      this.world.p1.comboCount = 0;
+      this.world.p1.comboTimer = 0;
+      this.world.p1.x = w * 0.26;
+      this.world.p1.y = floorY;
+      this.world.p1.vx = 0;
+      this.world.p1.vy = 0;
+      const challenger = makeFighter('p2', nextName, 0, nextStyle, w, floorY);
+      challenger.hueShift = nextHueShift;
+      this.world.p2 = challenger;
+    } else {
+      this.world.p2.hp = Math.min(this.world.p2.maxHp, this.world.p2.hp + 300);
+      this.world.p2.displayHp = this.world.p2.hp;
+      this.world.p2.state = 'idle';
+      this.world.p2.action = null;
+      this.world.p2.comboCount = 0;
+      this.world.p2.comboTimer = 0;
+      this.world.p2.x = w * 0.74;
+      this.world.p2.y = floorY;
+      this.world.p2.vx = 0;
+      this.world.p2.vy = 0;
+      const challenger = makeFighter('p1', nextName, 0, nextStyle, w, floorY);
+      challenger.hueShift = nextHueShift;
+      this.world.p1 = challenger;
+    }
+
+    const prevTheme = this.world.arenaTheme;
+    const nextTheme = pickNextArenaTheme(prevTheme, this.settings.arenaMode);
+    this.world.arenaTheme = nextTheme;
+    this.world.floorDamage = 0;
+    this.world.koSlowMoTimer = 0;
+    this.world.craters = [];
+    this.world.koBanner = null;
+    this.world.transformSeq = null;
+    this.world.kiOrbs = [];
+    this.world.orbPickups = [];
+    this.world.smearArcs = [];
+    this.world.afterimages = [];
+    this.world.flurryClash = null;
+    this.world.ultimateSeq = null;
+    this.votes = { p1: 0, p2: 0 };
+    this.pushNotif(`${nextName} (${STYLE_DISPLAY_NAMES[nextStyle]}) masuk!`, '#2563eb');
+    if (nextTheme !== prevTheme) {
+      this.pushNotif(`ARENA: ${ARENA_META[nextTheme].name.toUpperCase()}!`, '#0284c7');
+    }
+    this.roundsPlayed += 1;
+    if (this.settings.autoBossRaid && !this.world.bossRaid && this.roundsPlayed % 3 === 0) {
+      const tId = window.setTimeout(() => {
+        this.startBossRaid();
+      }, 1600);
+      this.timers.push(tId);
+    }
+    this.emitHud();
+  }
+
+  public startBossRaid(customHp?: number): void {
+    AudioFX.unlock();
+    const hp = typeof customHp === 'number' && customHp > 0 ? customHp : BOSS_RAID_CONFIG.defaultHp;
+    this.world.bossRaid = initBossRaidState(hp);
+    this.world.beamClash = null;
+    this.world.ultimateSeq = null;
+    this.world.flurryClash = null;
+    this.world.koBanner = null;
+
+    // Both fighters face right together as a raid vanguard
+    this.world.p1.x = this.world.w * 0.18;
+    this.world.p1.y = this.world.floorY;
+    this.world.p1.facing = 1;
+    this.world.p1.state = 'idle';
+
+    this.world.p2.x = this.world.w * 0.32;
+    this.world.p2.y = this.world.floorY;
+    this.world.p2.facing = 1;
+    this.world.p2.state = 'idle';
+
+    AudioFX.announce('boss_incoming');
+    this.pushNotif('PERINGATAN! BOSS RAID VOIDRAX MUNCUL!', '#dc2626');
+    this.emitHud();
+  }
+
+  public endBossRaid(defeated = false): void {
+    if (!this.world.bossRaid) return;
+    const boss = this.world.bossRaid;
+
+    if (defeated) {
+      boss.victoryTimer = 3.5;
+      boss.attack = null;
+      boss.hp = 0;
+      const topRaider = boss.topRaiders[0];
+      boss.mvpName = topRaider ? topRaider.name : 'Penonton';
+      boss.mvpDamage = topRaider ? topRaider.damage : 0;
+
+      this.world.impactFlash = 0.22;
+      this.world.impactFlashInvert = true;
+      this.world.koSlowMoTimer = 1.1;
+      this.world.koZoomFocusX = boss.x;
+      this.world.koZoomFocusY = boss.y;
+      this.addTrauma(1.0);
+      AudioFX.koSlowMoBoom();
+      AudioFX.announce('boss_defeated', boss.mvpName);
+
+      if (topRaider) {
+        this.gifters = recordGifterContribution(this.gifters, topRaider.name, 500);
+        saveGifters(this.gifters);
+        this.showSpotlight(topRaider.name, 500, 'MVP BOSS RAID!');
+      }
+      this.pushNotif(`BOSS VOIDRAX KALAH! MVP: ${boss.mvpName}!`, '#facc15');
+    } else {
+      this.world.bossRaid = null;
+      this.pushNotif('Boss Raid dihentikan', '#64748b');
+    }
+    this.emitHud();
+  }
+
+  public attackBossRaid(
+    sender: string,
+    damage: number,
+    type: 'ki' | 'melee' | 'ultimate' = 'ki',
+  ): void {
+    const boss = this.world.bossRaid;
+    if (!boss || !boss.active || boss.hp <= 0) return;
+
+    boss.hp = Math.max(0, boss.hp - damage);
+    boss.hitFlash = 0.14;
+    boss.phase = computeBossPhase(boss.hp, boss.maxHp);
+
+    const res = recordBossRaidDamage(boss.raiders, sender, damage);
+    boss.raiders = res.raiders;
+    boss.topRaiders = res.topRaiders;
+
+    const hitX = boss.x + (Math.random() - 0.5) * 60;
+    const hitY = boss.y - 40 + (Math.random() - 0.5) * 50;
+
+    const isHeavy = damage > 180;
+    this.spawnSparks(hitX, hitY, isHeavy ? '#facc15' : '#c084fc', isHeavy ? 16 : 8, isHeavy ? 260 : 170, true);
+    this.spawnShockRing(hitX, hitY, isHeavy ? '#ffffff' : '#a855f7', isHeavy ? 68 : 34, isHeavy ? 68 : 34, 3.5);
+    this.addFloatText(hitX, hitY - 14, `${sender} -${damage}!`, isHeavy ? '#fde047' : '#e0e7ff', isHeavy ? 20 : 15);
+    this.world.floorDamage = advanceFloorDamage(this.world.floorDamage, isHeavy ? 4 : 1.5);
+    this.addTrauma(isHeavy ? 0.42 : 0.16);
+
+    AudioFX.hit(isHeavy);
+
+    // Vanguard fighter animation reaction
+    const actor = Math.random() < 0.5 ? this.world.p1 : this.world.p2;
+    actor.facing = 1;
+    actor.action = { type: type === 'ultimate' ? 'rush' : 'jab', phase: 'impact', timer: 0.08, step: 0, maxSteps: 1, hitDone: true };
+
+    if (boss.hp <= 0) {
+      this.endBossRaid(true);
+    }
+  }
+
+  private setJointTargets(f: Fighter, target: Partial<JointPose>, dt: number): void {
+    const k = Math.min(1, dt * 22);
+    for (const key of Object.keys(target) as Array<keyof JointPose>) {
+      const val = target[key];
+      if (typeof val === 'number') {
+        f.joints[key] += (val - f.joints[key]) * k;
+      }
+    }
+  }
+
+  private updateRibbons(f: Fighter, dt: number): void {
+    const powered =
+      f.powerTimer > 0 ||
+      f.state === 'beam' ||
+      f.state === 'beamCharge' ||
+      f.state === 'ultimateCharge' ||
+      f.state === 'ultimateFire';
+    const wind = -f.facing * (powered ? 24 : 11) - f.vx * 0.04;
+
+    f.scarf[0].x = f.x - f.facing * 7;
+    f.scarf[0].y = f.y - 74;
+    for (let i = 1; i < f.scarf.length; i++) {
+      const prev = f.scarf[i - 1];
+      const cur = f.scarf[i];
+      const flutter = Math.sin(this.world.time * 16 - i * 1.15 + f.bounce) * (3 + i * 0.9);
+      cur.x += (prev.x + wind * 0.42 - cur.x) * Math.min(1, dt * 20);
+      cur.y += (prev.y + 1.8 + flutter * 0.48 - cur.y) * Math.min(1, dt * 20);
+    }
+
+    f.beltTail[0].x = f.x - f.facing * 4;
+    f.beltTail[0].y = f.y - 36;
+    for (let i = 1; i < f.beltTail.length; i++) {
+      const prev = f.beltTail[i - 1];
+      const cur = f.beltTail[i];
+      const flutter = Math.cos(this.world.time * 14 - i * 1.1 + f.bounce) * (2.6 + i * 0.75);
+      cur.x += (prev.x + wind * 0.34 - cur.x) * Math.min(1, dt * 18);
+      cur.y += (prev.y + 4.4 + flutter * 0.38 - cur.y) * Math.min(1, dt * 18);
+    }
+  }
+
+  private updateFighter(f: Fighter, opp: Fighter, dt: number): void {
+    const { floorY, w } = this.world;
+    const enraged = isFighterEnraged(f);
+    f.bounce += dt * (enraged ? 9.8 : 5.4);
+    f.auraPhase += dt * (enraged ? 4.8 : 2.1);
+    f.displayHp += (f.hp - f.displayHp) * Math.min(1, dt * 4.2);
+
+    if (f.hitFlash > 0) f.hitFlash -= dt;
+    if (f.vanishFlash > 0) f.vanishFlash -= dt;
+    if (f.transformFlash > 0) f.transformFlash = Math.max(0, f.transformFlash - dt);
+    if (f.powerTimer > 0) f.powerTimer = Math.max(0, f.powerTimer - dt);
+    if (f.comboTimer > 0) {
+      f.comboTimer -= dt;
+      if (f.comboTimer <= 0 && f.comboCount > 0) {
+        f.comboCount = 0;
+      }
+    }
+    if (f.stateTimer > 0) {
+      f.stateTimer -= dt;
+      if (
+        f.stateTimer <= 0 &&
+        !this.world.beamClash &&
+        !this.world.ultimateSeq &&
+        !this.world.flurryClash &&
+        !this.world.koBanner &&
+        f.state !== 'ko'
+      ) {
+        f.state = 'idle';
+      }
+    }
+
+    const powered = enraged;
+    const minS = powered ? 1.1 : 0.42;
+    const maxS = powered ? 1.72 : 0.85;
+    const wave = 0.5 + 0.5 * Math.sin(f.auraPhase);
+    f.auraScale += (minS + (maxS - minS) * Math.pow(wave, 1.1) - f.auraScale) * Math.min(1, dt * 5);
+
+    f.ringCd -= dt;
+    if (f.state !== 'ko' && f.ringCd <= 0 && powered) {
+      f.ringCd = 0.36;
+      this.spawnShockRing(f.x, floorY, f.style.spark, 58 * f.auraScale, 15 * f.auraScale, 2.8);
+    }
+
+    f.squashX += (1 - f.squashX) * Math.min(1, dt * 13);
+    f.squashY += (1 - f.squashY) * Math.min(1, dt * 13);
+
+    f.x += f.vx * dt;
+    f.y += f.vy * dt;
+    f.vx *= Math.pow(0.055, dt);
+
+    const airborneAction =
+      f.action?.type === 'axeKick' ||
+      f.action?.type === 'meteorHook' ||
+      f.action?.type === 'dropkick' ||
+      f.action?.type === 'risingKnee';
+    const gravity = f.state === 'hover' || f.state === 'flurry' || airborneAction ? 260 : 940;
+    if (f.y < floorY) {
+      f.vy += gravity * dt;
+      f.isAirborne = true;
+    } else {
+      if (f.vy > 210) {
+        f.squashX = 1.24;
+        f.squashY = 0.78;
+        this.spawnDust(f.x, floorY, -f.facing, 4);
+        if (f.vy > 360) {
+          this.addCrater(f.x, 54);
+          this.addTrauma(0.32);
+        }
+      }
+      f.y = floorY;
+      f.vy = 0;
+      f.isAirborne = false;
+    }
+
+    f.x = Math.max(46, Math.min(w - 46, f.x));
+    if (f.state !== 'ko' && !this.world.beamClash && !this.world.ultimateSeq) {
+      f.facing = opp.x >= f.x ? 1 : -1;
+    }
+
+    let targetTilt = f.state === 'hurt' ? -0.36 : f.state === 'dash' ? 0.34 : 0.12;
+    let targetHead = f.state === 'hurt' ? -0.2 : -0.05;
+    let pose: JointPose = {
+      lShoulder: -0.78 + Math.sin(f.bounce) * 0.14,
+      lElbow: -1.12,
+      rShoulder: -0.28 - Math.cos(f.bounce) * 0.12,
+      rElbow: -1.18,
+      lHip: 0.42 + Math.sin(f.bounce * 0.5) * 0.08,
+      lKnee: -0.38,
+      rHip: -0.48 - Math.sin(f.bounce * 0.5) * 0.08,
+      rKnee: -0.28,
+    };
+
+    if (f.state === 'beamCharge' || f.state === 'ultimateCharge') {
+      targetTilt = -0.14;
+      pose =
+        f.style.key === 'violet' && f.state === 'ultimateCharge'
+          ? { lShoulder: -2.6, lElbow: -0.15, rShoulder: -2.65, rElbow: -0.12, lHip: 0.42, lKnee: 0.06, rHip: -0.46, rKnee: 0.16 }
+          : { lShoulder: 0.72, lElbow: -0.92, rShoulder: 0.88, rElbow: -0.84, lHip: 0.42, lKnee: 0.06, rHip: -0.46, rKnee: 0.16 };
+    } else if (f.state === 'beam' || f.state === 'ultimateFire') {
+      targetTilt = 0.16;
+      pose = { lShoulder: -1.68, lElbow: -0.06, rShoulder: -1.72, rElbow: -0.04, lHip: 0.46, lKnee: 0.04, rHip: -0.5, rKnee: 0.2 };
+    } else if (f.state === 'hurt') {
+      pose = { lShoulder: 0.95, lElbow: -1.15, rShoulder: 0.72, rElbow: -1.05, lHip: 0.48, lKnee: -0.65, rHip: -0.45, rKnee: -0.35 };
+    } else if (f.state === 'dash') {
+      pose = { lShoulder: 0.88, lElbow: -0.5, rShoulder: 0.72, rElbow: -0.62, lHip: 0.75, lKnee: -0.75, rHip: -0.18, rKnee: -0.85 };
+    } else if (f.state === 'deflect') {
+      targetTilt = 0.14;
+      pose = { lShoulder: -1.32, lElbow: -0.35, rShoulder: -1.1, rElbow: -0.6, lHip: 0.48, lKnee: -0.42, rHip: -0.52, rKnee: -0.25 };
+    } else if (f.state === 'win') {
+      targetTilt = 0;
+      pose = { lShoulder: 0.4, lElbow: -0.95, rShoulder: -2.5, rElbow: -0.15, lHip: 0.25, lKnee: -0.1, rHip: -0.28, rKnee: -0.12 };
+    } else if (f.action) {
+      const act = f.action;
+      act.timer -= dt;
+
+      if (act.phase === 'anticipation') {
+        targetTilt = -0.2;
+        pose = { lShoulder: 0.95, lElbow: -1.25, rShoulder: 0.8, rElbow: -1.25, lHip: 0.48, lKnee: -0.55, rHip: -0.55, rKnee: -0.45 };
+        if (act.timer <= 0) {
+          act.phase = 'windup';
+          act.timer = act.type === 'rush' ? 0.04 : act.type === 'axeKick' || act.type === 'meteorHook' ? 0.075 : 0.055;
+        }
+      } else if (act.phase === 'windup') {
+        targetTilt = -0.08;
+        if (act.type === 'roundhouse' || act.type === 'sweepKick') {
+          pose.rHip = -1.25;
+          pose.rKnee = -1.2;
+        } else if (act.type === 'axeKick' || act.type === 'dropkick') {
+          targetTilt = -0.25;
+          pose.rHip = -2.25;
+          pose.rKnee = -0.15;
+        } else {
+          pose.rShoulder = 1.08;
+          pose.rElbow = -1.2;
+        }
+        if (act.timer <= 0) {
+          act.phase = 'impact';
+          act.timer = act.type === 'rush' ? 0.08 : act.type === 'dropkick' || act.type === 'sweepKick' ? 0.12 : 0.105;
+          const lungeVx =
+            act.type === 'dropkick'
+              ? 280
+              : act.type === 'rush'
+                ? 235
+                : act.type === 'cross' || act.type === 'sweepKick'
+                  ? 215
+                  : act.type === 'axeKick' || act.type === 'risingKnee'
+                    ? 190
+                    : 155;
+          f.vx = f.facing * lungeVx;
+          f.squashX = 1.18;
+          f.squashY = 0.86;
+
+          if (!act.hitDone) {
+            act.hitDone = true;
+            const dist = Math.abs(opp.x - f.x);
+            if (act.type === 'jab') {
+              AudioFX.whoosh();
+              this.spawnSmear(f.x + f.facing * 26, f.y - 62, f.facing, f.style.spark, -0.08, 44, Math.PI * 0.72);
+              if (dist < 126) {
+                this.applyHit(opp, 22, f, false, opp.x, opp.y - 60, 110, -30);
+              }
+            } else if (act.type === 'cross') {
+              AudioFX.slash();
+              this.spawnAfterimage(f, 0.42);
+              this.spawnSmear(f.x + f.facing * 28, f.y - 58, f.facing, f.style.spark, 0.14, 56, Math.PI * 0.88);
+              if (dist < 132) {
+                this.applyHit(opp, 34, f, Math.random() < 0.35, opp.x, opp.y - 58, 240, -80);
+              }
+            } else if (act.type === 'uppercut') {
+              AudioFX.slash();
+              f.vy = -205;
+              f.isAirborne = true;
+              this.spawnAfterimage(f, 0.48);
+              this.spawnSmear(f.x + f.facing * 24, f.y - 78, f.facing, f.style.spark, -0.68, 60, Math.PI * 0.92);
+              if (dist < 132) {
+                this.applyHit(opp, 46, f, true, opp.x, opp.y - 68, 175, -385);
+              }
+            } else if (act.type === 'meteorHook') {
+              AudioFX.slash();
+              f.vy = -125;
+              f.isAirborne = true;
+              this.spawnAfterimage(f, 0.5);
+              this.spawnSmear(f.x + f.facing * 24, f.y - 52, f.facing, f.style.spark, 0.62, 62, Math.PI * 0.95);
+              if (dist < 134) {
+                this.applyHit(opp, 48, f, true, opp.x, opp.y - 52, 220, 290);
+                this.addCrater(opp.x, 60);
+              }
+            } else if (act.type === 'roundhouse') {
+              AudioFX.slash();
+              this.spawnAfterimage(f, 0.42);
+              this.spawnSmear(f.x + f.facing * 26, f.y - 54, f.facing, f.style.spark, 0.08, 60, Math.PI * 0.9);
+              if (dist < 136) {
+                this.applyHit(opp, 40, f, true, opp.x, opp.y - 54, 295, -165);
+              }
+            } else if (act.type === 'axeKick') {
+              AudioFX.slash();
+              this.spawnAfterimage(f, 0.48);
+              this.spawnSmear(f.x + f.facing * 22, f.y - 52, f.facing, f.style.spark, 0.78, 64, Math.PI * 0.96);
+              if (dist < 136) {
+                this.applyHit(opp, 52, f, true, opp.x, opp.y - 56, 230, 320);
+                this.addCrater(opp.x, 64);
+              }
+            } else if (act.type === 'risingKnee') {
+              AudioFX.slash();
+              f.vy = -225;
+              f.isAirborne = true;
+              this.spawnSmear(f.x + f.facing * 22, f.y - 68, f.facing, f.style.spark, -0.52, 54, Math.PI * 0.84);
+              if (dist < 134) {
+                this.applyHit(opp, 36, f, false, opp.x, opp.y - 64, 150, -280);
+              }
+            } else if (act.type === 'dropkick') {
+              AudioFX.slash();
+              f.vy = -95;
+              f.isAirborne = true;
+              this.spawnAfterimage(f, 0.56);
+              this.spawnSmear(f.x + f.facing * 28, f.y - 52, f.facing, f.style.spark, 0.04, 62, Math.PI * 0.88);
+              if (dist < 152) {
+                this.applyHit(opp, 42, f, true, opp.x, opp.y - 54, 330, -180);
+              }
+            } else if (act.type === 'sweepKick') {
+              AudioFX.whoosh();
+              this.spawnDust(f.x + f.facing * 18, floorY, f.facing, 4);
+              this.spawnSmear(f.x + f.facing * 26, f.y - 18, f.facing, f.style.spark, 0.28, 56, Math.PI * 0.82);
+              if (dist < 134 && opp.y > floorY - 36) {
+                this.applyHit(opp, 28, f, false, opp.x, opp.y - 24, 115, -235);
+              }
+            } else if (act.type === 'rush') {
+              AudioFX.slash();
+              this.spawnAfterimage(f, 0.52);
+              const stepMod = act.step % 4;
+              const smearAng = stepMod === 1 ? -0.62 : stepMod === 2 ? 0.06 : stepMod === 3 ? 0.65 : -0.14;
+              this.spawnSmear(
+                f.x + f.facing * 28,
+                f.y - (stepMod === 1 ? 74 : 56),
+                f.facing,
+                f.style.spark,
+                smearAng,
+                stepMod === 2 || stepMod === 3 ? 60 : 50,
+                Math.PI * 0.88,
+              );
+              const isFinisher = act.step >= act.maxSteps - 1;
+              if (dist < 136) {
+                const dmg = isFinisher ? 44 : stepMod === 2 ? 28 : 23;
+                const kVx = isFinisher ? 310 : stepMod === 2 ? 210 : 90;
+                const kVy = isFinisher ? 260 : stepMod === 1 ? -210 : -40;
+                this.applyHit(opp, dmg, f, isFinisher, opp.x, opp.y - 56, kVx, kVy);
+                if (isFinisher) {
+                  this.addCrater(opp.x, 62);
+                }
+              }
+            } else if (act.type === 'barrage') {
+              AudioFX.kiBlast();
+              const spread = (act.step - 1.5) * 42;
+              this.spawnKiOrb(f, f.x + f.facing * 32, f.y - 62, f.facing * 420, spread, 20, act.step === 3);
+            } else {
+              AudioFX.kiBlast();
+              this.spawnKiOrb(f, f.x + f.facing * 34, f.y - 58, f.facing * 405, 0, 26, Math.random() < 0.3);
+            }
+          }
+        }
+      } else if (act.phase === 'impact') {
+        targetTilt = 0.36;
+        if (act.type === 'roundhouse' || act.type === 'dropkick' || act.type === 'sweepKick') {
+          pose.rHip = -1.62;
+          pose.rKnee = -0.08;
+        } else if (act.type === 'axeKick') {
+          targetTilt = 0.42;
+          pose.rHip = -0.82;
+          pose.rKnee = -0.04;
+        } else if (act.type === 'uppercut' || act.type === 'risingKnee') {
+          pose.rShoulder = -2.35;
+          pose.rElbow = -0.18;
+          pose.lHip = 0.62;
+          pose.lKnee = -0.25;
+        } else {
+          const alt = act.step % 2 === 1;
+          pose.rShoulder = alt ? 0.6 : -1.52;
+          pose.rElbow = alt ? -1.1 : -0.06;
+          pose.lShoulder = alt ? -1.52 : 0.65;
+          pose.lElbow = alt ? -0.06 : -1.12;
+        }
+        if (act.timer <= 0) {
+          act.phase = 'follow';
+          act.timer = act.type === 'barrage' ? 0.06 : 0.075;
+        }
+      } else if (act.phase === 'follow') {
+        targetTilt = 0.2;
+        if (act.timer <= 0) {
+          if ((act.type === 'rush' || act.type === 'barrage') && act.step + 1 < act.maxSteps) {
+            act.step += 1;
+            act.phase = 'anticipation';
+            act.timer = act.type === 'barrage' ? 0.035 : 0.03;
+            act.hitDone = false;
+            if (act.type === 'rush') {
+              // Step 2 Z-Vanishes behind the opponent for a dynamic spinning kick angle!
+              if (act.step === 2) {
+                this.spawnAfterimage(f, 0.56);
+                f.x = Math.max(52, Math.min(w - 52, opp.x - opp.facing * 62));
+                f.facing = opp.x >= f.x ? 1 : -1;
+              } else {
+                f.x = Math.max(52, Math.min(w - 52, opp.x - opp.facing * 58));
+              }
+            }
+          } else {
+            act.phase = 'recovery';
+            act.timer = 0.085;
+          }
+        }
+      } else {
+        targetTilt = 0.08;
+        if (act.timer <= 0) {
+          f.action = null;
+        }
+      }
+    }
+
+    f.torsoTilt += (targetTilt - f.torsoTilt) * Math.min(1, dt * 16);
+    f.headTilt += (targetHead - f.headTilt) * Math.min(1, dt * 14);
+    this.setJointTargets(f, pose, dt);
+    this.updateRibbons(f, dt);
+
+    if (f.state !== 'ko' && powered && Math.random() < 0.68) {
+      this.world.sparks.push({
+        x: f.x + (Math.random() - 0.5) * 48 * f.auraScale,
+        y: f.y - 6 - Math.random() * 58,
+        vx: (Math.random() - 0.5) * 26,
+        vy: -90 - Math.random() * 115,
+        r: 1.6 + Math.random() * 2.2,
+        color: f.style.spark,
+        life: 0.34,
+        maxLife: 0.34,
+        streak: true,
+      });
+    }
+    if (powered && Math.random() < 0.16) {
+      this.spawnLightning(f.x, f.y - 58, f.style.spark, 58 * f.auraScale);
+    }
+
+    if (
+      this.world.koBanner ||
+      this.world.beamClash ||
+      this.world.ultimateSeq ||
+      this.world.flurryClash ||
+      f.state === 'ko' ||
+      f.action
+    ) {
+      return;
+    }
+
+    f.aiCd -= dt;
+    const dist = Math.abs(opp.x - f.x);
+    if (f.aiCd <= 0) {
+      const roll = Math.random();
+      if (dist < 126) {
+        if (roll < 0.12) {
+          this.triggerMidAirFlurry();
+        } else if (roll < 0.24) {
+          this.triggerInstantVanish(f.side);
+        } else {
+          const nextMove = pickNextMeleeAction(dist, f.lastActionType);
+          const steps = nextMove === 'rush' ? 4 : 1;
+          f.action = { type: nextMove, phase: 'anticipation', timer: 0.05, step: 0, maxSteps: steps, hitDone: false };
+          f.lastActionType = nextMove;
+        }
+        f.aiCd = 0.42 + Math.random() * 0.26;
+      } else if (dist < 195 && roll < 0.42) {
+        const midMove = pickNextMeleeAction(dist, f.lastActionType);
+        f.action = { type: midMove, phase: 'anticipation', timer: 0.05, step: 0, maxSteps: 1, hitDone: false };
+        f.lastActionType = midMove;
+        f.aiCd = 0.48 + Math.random() * 0.24;
+      } else if (roll < 0.2 && (f.powerTimer > 0 || Math.random() < 0.45)) {
+        this.triggerInstantVanish(f.side);
+        f.aiCd = 0.72;
+      } else if (roll < 0.36) {
+        f.action = { type: 'barrage', phase: 'anticipation', timer: 0.05, step: 0, maxSteps: 4, hitDone: false };
+        f.lastActionType = 'barrage';
+        f.aiCd = 0.75 + Math.random() * 0.25;
+      } else if (roll < 0.52) {
+        f.action = { type: 'beam', phase: 'anticipation', timer: 0.05, step: 0, maxSteps: 1, hitDone: false };
+        f.lastActionType = 'beam';
+        f.aiCd = 0.56 + Math.random() * 0.26;
+      } else {
+        f.state = 'dash';
+        f.stateTimer = 0.24;
+        this.spawnAfterimage(f, 0.5);
+        f.vx = f.facing * (340 + Math.random() * 85);
+        if (f.y >= floorY - 2 && Math.random() < 0.52) {
+          f.vy = -290;
+          f.isAirborne = true;
+        }
+        this.spawnDust(f.x, floorY, -f.facing, 3);
+        AudioFX.whoosh();
+        f.aiCd = 0.34 + Math.random() * 0.26;
+      }
+    } else if (dist > 138) {
+      f.vx += f.facing * 260 * dt;
+    }
+  }
+
+  private spawnKiOrb(owner: Fighter, x: number, y: number, vx: number, vy: number, dmg: number, crit: boolean): void {
+    this.world.kiOrbs.push({
+      x,
+      y,
+      vx,
+      vy,
+      ownerSide: owner.side,
+      color: owner.style.spark,
+      dmg,
+      crit,
+      r: owner.powerTimer > 0 ? 11.5 : 8.5,
+      deflected: false,
+      trail: [{ x, y }],
+    });
+  }
+
+  private update(rawDt: number): void {
+    if (this.world.koSlowMoTimer > 0) {
+      this.world.koSlowMoTimer = Math.max(0, this.world.koSlowMoTimer - rawDt);
+    }
+    const timeScale = computeTimeScale(this.world.koSlowMoTimer);
+    const dt = rawDt * timeScale;
+    this.world.time += dt;
+
+    const anySuper = isFighterEnraged(this.world.p1) || isFighterEnraged(this.world.p2);
+    const highCombo = this.world.p1.comboCount >= 3 || this.world.p2.comboCount >= 3;
+    const isRaid = Boolean(this.world.bossRaid && this.world.bossRaid.active);
+    const bgmLevel =
+      isRaid || this.world.beamClash || this.world.ultimateSeq || this.world.flurryClash
+        ? 2
+        : anySuper || highCombo
+          ? 1
+          : 0;
+    AudioFX.setBgmIntensity(bgmLevel);
+
+    if (this.world.impactFlash > 0) {
+      this.world.impactFlash = Math.max(0, this.world.impactFlash - rawDt);
+    }
+    this.world.speedLineAlpha = Math.max(0, this.world.speedLineAlpha - rawDt * 1.4);
+
+    const cam = this.world.camera;
+    if (cam.trauma > 0) {
+      cam.trauma = Math.max(0, cam.trauma - rawDt * 2.2);
+      const shake = cam.trauma * cam.trauma * 14;
+      cam.shakeX = (Math.random() - 0.5) * 2 * shake;
+      cam.shakeY = (Math.random() - 0.5) * 2 * shake;
+    } else {
+      cam.shakeX = 0;
+      cam.shakeY = 0;
+    }
+
+    if (this.world.hitstop > 0) {
+      this.world.hitstop = Math.max(0, this.world.hitstop - rawDt);
+      return;
+    }
+
+    const { p1, p2, w, h, floorY } = this.world;
+
+    if (this.world.ultimateSeq) {
+      const ult = this.world.ultimateSeq;
+      const caster = ult.side === 'p1' ? p1 : p2;
+      const target = ult.side === 'p1' ? p2 : p1;
+      const meta = ULTIMATE_MOVES[ult.styleKey];
+      ult.timer -= dt;
+      this.updateRibbons(p1, dt);
+      this.updateRibbons(p2, dt);
+
+      if (ult.phase === 'charge') {
+        const chargePose: JointPose =
+          ult.styleKey === 'violet'
+            ? { lShoulder: -2.6, lElbow: -0.15, rShoulder: -2.65, rElbow: -0.12, lHip: 0.42, lKnee: 0.06, rHip: -0.46, rKnee: 0.16 }
+            : { lShoulder: 0.72, lElbow: -0.92, rShoulder: 0.88, rElbow: -0.84, lHip: 0.42, lKnee: 0.06, rHip: -0.46, rKnee: 0.16 };
+        this.setJointTargets(caster, chargePose, dt);
+        this.addTrauma(0.08);
+        if (ult.timer <= 0) {
+          ult.phase = 'fire';
+          ult.timer = 1.05;
+          ult.maxTimer = 1.05;
+          caster.state = 'ultimateFire';
+          ult.sphereX = caster.x + caster.facing * 24;
+          ult.sphereY = floorY - 78;
+          this.world.impactFlash = 0.09;
+          this.world.impactFlashInvert = false;
+          this.addTrauma(0.75);
+          AudioFX.beamRoar();
+          this.emitHud();
+        }
+      } else {
+        this.setJointTargets(
+          caster,
+          { lShoulder: -1.68, lElbow: -0.06, rShoulder: -1.72, rElbow: -0.04, lHip: 0.46, lKnee: 0.04, rHip: -0.5, rKnee: 0.2 },
+          dt,
+        );
+        const progress = 1 - Math.max(0, ult.timer / ult.maxTimer);
+        if (ult.styleKey === 'violet') {
+          ult.sphereX = caster.x + (target.x - caster.x) * Math.min(1, progress * 1.45);
+          ult.sphereY = floorY - 148 + (floorY - 72 - (floorY - 148)) * Math.min(1, progress * 1.45);
+        }
+        ult.ringCd -= dt;
+        if (ult.ringCd <= 0) {
+          ult.ringCd = 0.16;
+          this.spawnSparks(target.x, floorY - 68, caster.style.spark, 8, 250, true);
+          this.spawnDust(caster.x, floorY, -caster.facing, 2);
+        }
+        if (!ult.hitDone && progress > 0.48) {
+          ult.hitDone = true;
+          AudioFX.impactBoom();
+          this.applyHit(target, meta.damage, caster, true, target.x, target.y - 68, 340, -210);
+          this.addCrater(target.x, 86);
+        }
+        if (ult.timer <= 0) {
+          this.world.ultimateSeq = null;
+          if (caster.state !== 'win') caster.state = 'idle';
+          if (target.state !== 'ko') target.state = 'idle';
+          this.emitHud();
+        }
+      }
+    } else if (this.world.flurryClash) {
+      const fc = this.world.flurryClash;
+      fc.timer -= dt;
+      fc.hitCd -= dt;
+      this.world.speedLineAlpha = 0.36;
+
+      p1.x = fc.x - 24 + Math.sin(this.world.time * 48) * 14;
+      p2.x = fc.x + 24 - Math.sin(this.world.time * 48) * 14;
+      p1.y = fc.y + Math.cos(this.world.time * 38) * 14;
+      p2.y = fc.y - Math.cos(this.world.time * 38) * 14;
+
+      if (fc.hitCd <= 0) {
+        fc.hitCd = 0.085;
+        fc.hits += 1;
+        this.spawnAfterimage(p1, 0.38);
+        this.spawnAfterimage(p2, 0.38);
+        this.spawnSmear(fc.x, fc.y - 52, fc.hits % 2 === 0 ? 1 : -1, fc.hits % 2 === 0 ? p1.style.spark : p2.style.spark, (Math.random() - 0.5) * 1.6, 56, Math.PI * 0.92);
+        this.spawnImpactStar(fc.x + (Math.random() - 0.5) * 28, fc.y - 52 + (Math.random() - 0.5) * 28, '#ffffff', 28, 8);
+        this.spawnSparks(fc.x, fc.y - 52, fc.hits % 2 === 0 ? p1.style.spark : p2.style.spark, 5, 220, true);
+        this.addTrauma(0.2);
+        AudioFX.flurryHit();
+      }
+
+      this.updateRibbons(p1, dt);
+      this.updateRibbons(p2, dt);
+      this.setJointTargets(p1, { rShoulder: -1.45, lShoulder: -0.9, rElbow: -0.1, lElbow: -1.0 }, dt);
+      this.setJointTargets(p2, { rShoulder: -1.45, lShoulder: -0.9, rElbow: -0.1, lElbow: -1.0 }, dt);
+
+      if (fc.timer <= 0) {
+        this.world.flurryClash = null;
+        this.spawnShockRing(fc.x, fc.y - 52, '#ffffff', 120, 120, 4.5);
+        this.spawnImpactStar(fc.x, fc.y - 52, '#fde047', 68, 12);
+        this.world.impactFlash = 0.065;
+        this.world.impactFlashInvert = false;
+        this.addTrauma(0.62);
+        AudioFX.impactBoom();
+        p1.state = 'idle';
+        p2.state = 'idle';
+        p1.vx = -290;
+        p2.vx = 290;
+        p1.vy = -120;
+        p2.vy = -120;
+        p1.hp = Math.max(10, p1.hp - 36);
+        p2.hp = Math.max(10, p2.hp - 36);
+        this.emitHud();
+      }
+    } else if (this.world.beamClash) {
+      const bc = this.world.beamClash;
+      this.updateRibbons(p1, dt);
+      this.updateRibbons(p2, dt);
+      p1.displayHp += (p1.hp - p1.displayHp) * Math.min(1, dt * 6);
+      p2.displayHp += (p2.hp - p2.displayHp) * Math.min(1, dt * 6);
+
+      if (bc.phase === 'charge') {
+        bc.chargeTimer -= dt;
+        this.addTrauma(0.08);
+        this.setJointTargets(p1, { lShoulder: 0.72, lElbow: -0.92, rShoulder: 0.88, rElbow: -0.84, lHip: 0.42, lKnee: 0.06, rHip: -0.46, rKnee: 0.16 }, dt);
+        this.setJointTargets(p2, { lShoulder: 0.72, lElbow: -0.92, rShoulder: 0.88, rElbow: -0.84, lHip: 0.42, lKnee: 0.06, rHip: -0.46, rKnee: 0.16 }, dt);
+        if (bc.chargeTimer <= 0) {
+          bc.phase = 'firing';
+          p1.state = 'beam';
+          p2.state = 'beam';
+          this.world.impactFlash = 0.08;
+          this.world.impactFlashInvert = false;
+          this.addTrauma(0.55);
+          AudioFX.beamRoar();
+          this.emitHud();
+        }
+      } else {
+        bc.timer -= dt;
+        bc.ratio += (Math.random() - 0.5) * dt * 0.48;
+        bc.ratio += (p1.powerTimer > p2.powerTimer ? 0.08 : p2.powerTimer > p1.powerTimer ? -0.08 : 0) * dt;
+        bc.ratio = Math.max(0.06, Math.min(0.94, bc.ratio));
+        this.addTrauma(0.18);
+
+        this.setJointTargets(p1, { lShoulder: -1.68, lElbow: -0.06, rShoulder: -1.72, rElbow: -0.04, lHip: 0.46, lKnee: 0.04, rHip: -0.5, rKnee: 0.2 }, dt);
+        this.setJointTargets(p2, { lShoulder: -1.68, lElbow: -0.06, rShoulder: -1.72, rElbow: -0.04, lHip: 0.46, lKnee: 0.04, rHip: -0.5, rKnee: 0.2 }, dt);
+
+        const sx = p1.x + 42;
+        const ex = p2.x - 42;
+        const cx = sx + (ex - sx) * bc.ratio;
+        const by = floorY - 72;
+        bc.ringCd -= dt;
+        bc.debrisCd -= dt;
+        if (bc.ringCd <= 0) {
+          bc.ringCd = 0.16;
+          this.spawnShockRing(sx + 8, by, p1.style.spark, 16, 40, 3);
+          this.spawnShockRing(ex - 8, by, p2.style.spark, 16, 40, 3);
+          this.spawnSparks(cx, by, Math.random() < 0.5 ? p1.style.spark : p2.style.spark, 6, 260, true);
+          if (Math.random() < 0.55) this.spawnLightning(cx, by, '#ffffff', 62);
+        }
+        if (bc.debrisCd <= 0) {
+          bc.debrisCd = 0.28;
+          this.spawnDust(p1.x, floorY, -1, 2);
+          this.spawnDust(p2.x, floorY, 1, 2);
+          this.spawnExplosionRocks(cx, floorY, 1);
+        }
+
+        if (bc.timer <= 0) {
+          const winnerSide = resolveBeamWinner(bc.ratio);
+          const winner = winnerSide === 'p1' ? p1 : p2;
+          const loser = winnerSide === 'p1' ? p2 : p1;
+          this.world.beamClash = null;
+          p1.state = 'idle';
+          p2.state = 'idle';
+          AudioFX.impactBoom();
+          this.applyHit(loser, 240, winner, true, loser.x, loser.y - 68, 320, -195);
+          this.addCrater(loser.x, 78);
+          this.emitHud();
+        }
+      }
+    } else if (this.world.bossRaid && this.world.bossRaid.active) {
+      const boss = this.world.bossRaid;
+      if (boss.cutinTimer > 0) {
+        boss.cutinTimer = Math.max(0, boss.cutinTimer - rawDt);
+      }
+      if (boss.hitFlash > 0) {
+        boss.hitFlash = Math.max(0, boss.hitFlash - dt);
+      }
+      if (boss.victoryTimer > 0) {
+        boss.victoryTimer -= rawDt;
+        if (boss.victoryTimer <= 0) {
+          this.world.bossRaid = null;
+          this.nextMatch();
+        }
+      } else {
+        boss.timer -= dt;
+        boss.attackCd -= dt;
+        if (boss.attackCd <= 0 && boss.hp > 0) {
+          boss.attackCd = boss.phase === 3 ? 2.2 : boss.phase === 2 ? 3.0 : 3.8;
+          const atkType = boss.phase === 3 && Math.random() < 0.5 ? 'meteor' : 'stomp';
+          boss.attack = { type: atkType, timer: 1.0, active: true };
+          if (atkType === 'stomp') {
+            AudioFX.bossStomp();
+            this.addTrauma(0.48);
+            this.world.floorDamage = advanceFloorDamage(this.world.floorDamage, 6);
+          } else {
+            AudioFX.impactBoom();
+            this.addTrauma(0.52);
+          }
+        }
+        if (boss.attack && boss.attack.active) {
+          boss.attack.timer -= dt;
+          if (boss.attack.timer <= 0) {
+            boss.attack.active = false;
+          }
+        }
+        if (boss.timer <= 0) {
+          this.endBossRaid(false);
+        }
+      }
+      this.updateFighter(p1, p2, dt);
+      this.updateFighter(p2, p1, dt);
+    } else {
+      this.updateFighter(p1, p2, dt);
+      this.updateFighter(p2, p1, dt);
+    }
+
+    const midX = (p1.x + p2.x) * 0.5;
+    const midY = (p1.y + p2.y) * 0.5 - 38;
+    const dist = Math.abs(p1.x - p2.x);
+    if (this.world.koSlowMoTimer > 0) {
+      cam.targetX = this.world.koZoomFocusX;
+      cam.targetY = this.world.koZoomFocusY;
+      cam.targetZoom = 1.34;
+    } else if (this.world.bossRaid && this.world.bossRaid.active) {
+      cam.targetX = w * 0.44;
+      cam.targetY = h * 0.52;
+      cam.targetZoom = 1.06;
+    } else if (this.world.beamClash || this.world.ultimateSeq) {
+      cam.targetX = w * 0.5;
+      cam.targetY = h * 0.5 + 14;
+      cam.targetZoom = 1.07;
+    } else if (this.world.flurryClash) {
+      cam.targetX = this.world.flurryClash.x;
+      cam.targetY = this.world.flurryClash.y + 42;
+      cam.targetZoom = 1.2;
+    } else {
+      cam.targetX = w * 0.5 + (midX - w * 0.5) * 0.25;
+      cam.targetY = h * 0.5 + (midY - (h * 0.5 + 32)) * 0.2;
+      cam.targetZoom = Math.max(1.0, Math.min(1.12, 1.14 - dist / (w * 1.45)));
+    }
+    const camK = Math.min(1, (this.world.koSlowMoTimer > 0 ? rawDt : dt) * 6.8);
+    cam.x += (cam.targetX - cam.x) * camK;
+    cam.y += (cam.targetY - cam.y) * camK;
+    cam.zoom += (cam.targetZoom - cam.zoom) * camK;
+
+    for (let i = this.world.kiOrbs.length - 1; i >= 0; i--) {
+      const o = this.world.kiOrbs[i];
+      o.x += o.vx * dt;
+      o.y += o.vy * dt;
+      o.trail.push({ x: o.x, y: o.y });
+      if (o.trail.length > 6) o.trail.shift();
+
+      const owner = o.ownerSide === 'p1' ? p1 : p2;
+      const opp = o.ownerSide === 'p1' ? p2 : p1;
+      if (!o.deflected && opp.state !== 'ko' && Math.abs(o.x - opp.x) < 28 && Math.abs(o.y - (opp.y - 56)) < 46) {
+        if (!o.crit && opp.state !== 'hurt' && Math.random() < 0.38) {
+          o.deflected = true;
+          o.vx = -o.vx * 0.65;
+          o.vy = -340 - Math.random() * 140;
+          opp.state = 'deflect';
+          opp.stateTimer = 0.16;
+          this.gainRage(opp, 9, opp.name);
+          this.spawnSparks(o.x, o.y, '#ffffff', 8, 190, true);
+          this.spawnShockRing(o.x, o.y, opp.style.spark, 26, 26, 2.5);
+          this.addFloatText(opp.x, opp.y - 236, 'DEFLECT!', '#e0f2fe', 15);
+          AudioFX.deflect();
+        } else {
+          this.applyHit(opp, o.dmg, owner, o.crit, o.x, o.y);
+          this.world.kiOrbs.splice(i, 1);
+        }
+      } else if (o.x < -80 || o.x > w + 80 || o.y < -80 || o.y > h + 80) {
+        this.world.kiOrbs.splice(i, 1);
+      }
+    }
+
+    // Floating Arena Orb Pickups (Senzu / Rage / Instant Awakening)
+    if (!this.world.koBanner && !this.world.beamClash && !this.world.ultimateSeq && !this.world.flurryClash) {
+      this.orbDropTimer -= dt;
+      if (this.orbDropTimer <= 0) {
+        this.orbDropTimer = 11 + Math.random() * 5;
+        this.spawnArenaOrb();
+      }
+    }
+    for (let i = this.world.orbPickups.length - 1; i >= 0; i--) {
+      const orb = this.world.orbPickups[i];
+      orb.life -= dt;
+      orb.bobPhase += dt * 4.5;
+      const orbY = orb.y + Math.sin(orb.bobPhase) * 6;
+      let pickedBy: Fighter | null = null;
+      for (const candidate of [p1, p2]) {
+        if (candidate.state !== 'ko' && Math.abs(candidate.x - orb.x) < 34 && Math.abs((candidate.y - 52) - orbY) < 60) {
+          pickedBy = candidate;
+          break;
+        }
+      }
+      if (pickedBy) {
+        AudioFX.orbPickup();
+        if (orb.kind === 'senzu') {
+          pickedBy.hp = Math.min(pickedBy.maxHp, pickedBy.hp + 200);
+          this.spawnSparks(orb.x, orbY, '#34d399', 16, 175, true);
+          this.addFloatText(pickedBy.x, pickedBy.y - 236, 'SENZU +200!', '#6ee7b7', 18);
+          this.pushNotif(`${pickedBy.name} ambil Senzu (+200 HP)`, '#059669');
+        } else if (orb.kind === 'rage') {
+          this.spawnSparks(orb.x, orbY, '#fb7185', 16, 175, true);
+          this.addFloatText(pickedBy.x, pickedBy.y - 236, 'RAGE +45!', '#fda4af', 18);
+          this.gainRage(pickedBy, 45, 'ORB RAGE');
+        } else {
+          this.spawnSparks(orb.x, orbY, '#facc15', 22, 220, true);
+          this.triggerPowerUp(pickedBy.side, 'ORB KI');
+        }
+        this.world.orbPickups.splice(i, 1);
+        this.emitHud();
+      } else if (orb.life <= 0) {
+        this.world.orbPickups.splice(i, 1);
+      }
+    }
+
+    if (this.world.transformSeq) {
+      this.world.transformSeq.timer -= dt;
+      if (this.world.transformSeq.timer <= 0) {
+        this.world.transformSeq = null;
+        this.emitHud();
+      }
+    }
+
+    for (let i = this.world.afterimages.length - 1; i >= 0; i--) {
+      this.world.afterimages[i].life -= dt;
+      if (this.world.afterimages[i].life <= 0) this.world.afterimages.splice(i, 1);
+    }
+    for (let i = this.world.smearArcs.length - 1; i >= 0; i--) {
+      this.world.smearArcs[i].life -= dt;
+      if (this.world.smearArcs[i].life <= 0) this.world.smearArcs.splice(i, 1);
+    }
+    for (let i = this.world.impactStars.length - 1; i >= 0; i--) {
+      this.world.impactStars[i].life -= dt;
+      if (this.world.impactStars[i].life <= 0) this.world.impactStars.splice(i, 1);
+    }
+    for (let i = this.world.sparks.length - 1; i >= 0; i--) {
+      const pt = this.world.sparks[i];
+      pt.x += pt.vx * dt;
+      pt.y += pt.vy * dt;
+      pt.vy += 120 * dt;
+      pt.life -= dt;
+      if (pt.life <= 0) this.world.sparks.splice(i, 1);
+    }
+    for (let i = this.world.dustClouds.length - 1; i >= 0; i--) {
+      const d = this.world.dustClouds[i];
+      d.x += d.vx * dt;
+      d.y += d.vy * dt;
+      d.r += dt * 19;
+      d.life -= dt;
+      if (d.life <= 0) this.world.dustClouds.splice(i, 1);
+    }
+    for (let i = this.world.shockRings.length - 1; i >= 0; i--) {
+      const sr = this.world.shockRings[i];
+      sr.life -= dt;
+      const t = 1 - Math.max(0, sr.life / sr.maxLife);
+      sr.rx = sr.maxRx * (0.2 + t * 0.9);
+      sr.ry = sr.maxRy * (0.2 + t * 0.9);
+      if (sr.life <= 0) this.world.shockRings.splice(i, 1);
+    }
+    for (let i = this.world.lightningArcs.length - 1; i >= 0; i--) {
+      this.world.lightningArcs[i].life -= dt;
+      if (this.world.lightningArcs[i].life <= 0) this.world.lightningArcs.splice(i, 1);
+    }
+    for (let i = this.world.rocks.length - 1; i >= 0; i--) {
+      const r = this.world.rocks[i];
+      r.x += r.vx * dt;
+      r.y += r.vy * dt;
+      r.rot += r.vRot * dt;
+      if (!r.floating) r.vy += 680 * dt;
+      r.life -= dt;
+      if (r.life <= 0) this.world.rocks.splice(i, 1);
+    }
+    for (let i = this.world.floatTexts.length - 1; i >= 0; i--) {
+      const ft = this.world.floatTexts[i];
+      ft.y += ft.vy * dt;
+      ft.vy *= Math.pow(0.18, dt);
+      ft.scale += (1 - ft.scale) * Math.min(1, dt * 14);
+      ft.life -= dt;
+      if (ft.life <= 0) this.world.floatTexts.splice(i, 1);
+    }
+
+    if (this.world.koBanner) {
+      this.world.koBanner.slide += (1 - this.world.koBanner.slide) * Math.min(1, rawDt * 10);
+      this.world.koBanner.timer -= rawDt;
+      if (this.world.koBanner.timer <= 0) {
+        this.nextMatch();
+      }
+    }
+
+    this.hudTimer -= dt;
+    if (this.hudTimer <= 0) {
+      this.hudTimer = 0.25;
+      if (this.world.beamClash || this.world.transformSeq || p1.comboCount > 0 || p2.comboCount > 0) {
+        this.emitHud();
+      }
+    }
+  }
+}
