@@ -4,6 +4,7 @@ import {
   ArenaThemeKey,
   BackgroundMode,
   BossRaiderEntry,
+  BossRaidAttackType,
   BossRaidState,
   ChatHypeState,
   FighterSide,
@@ -486,6 +487,98 @@ export const BOSS_RAID_CONFIG = {
   maxTimer: 90,
 };
 
+export interface BossAttackMeta {
+  label: string;
+  telegraph: number;
+  strike: number;
+  recovery: number;
+  damage: number;
+  target: FighterSide | 'both';
+  knockVx: number;
+  knockVy: number;
+}
+
+export const BOSS_ATTACK_META: Record<BossRaidAttackType, BossAttackMeta> = {
+  punch: {
+    label: 'ECLIPSE FIST',
+    telegraph: 0.42,
+    strike: 0.34,
+    recovery: 0.24,
+    damage: 145,
+    target: 'p2',
+    knockVx: -270,
+    knockVy: -115,
+  },
+  kick: {
+    label: 'VOID ROUNDHOUSE',
+    telegraph: 0.46,
+    strike: 0.36,
+    recovery: 0.26,
+    damage: 165,
+    target: 'p1',
+    knockVx: -310,
+    knockVy: -195,
+  },
+  slash: {
+    label: 'SHADOW CLAW REND',
+    telegraph: 0.5,
+    strike: 0.42,
+    recovery: 0.28,
+    damage: 135,
+    target: 'both',
+    knockVx: -240,
+    knockVy: -140,
+  },
+  stomp: {
+    label: 'EARTH CRUSHER',
+    telegraph: 0.56,
+    strike: 0.48,
+    recovery: 0.3,
+    damage: 130,
+    target: 'both',
+    knockVx: -220,
+    knockVy: -220,
+  },
+  meteor: {
+    label: 'OBSIDIAN METEOR',
+    telegraph: 0.65,
+    strike: 0.58,
+    recovery: 0.3,
+    damage: 160,
+    target: 'both',
+    knockVx: -190,
+    knockVy: -260,
+  },
+  laser: {
+    label: 'ECLIPSE ANNIHILATOR',
+    telegraph: 0.72,
+    strike: 0.68,
+    recovery: 0.34,
+    damage: 215,
+    target: 'both',
+    knockVx: -360,
+    knockVy: -180,
+  },
+};
+
+export function pickNextBossAttack(
+  phase: 1 | 2 | 3,
+  prev?: BossRaidAttackType | null,
+  rng: () => number = Math.random,
+): BossRaidAttackType {
+  const pool: BossRaidAttackType[] =
+    phase === 1
+      ? ['punch', 'kick', 'stomp', 'slash']
+      : phase === 2
+        ? ['punch', 'kick', 'slash', 'stomp', 'meteor']
+        : ['punch', 'kick', 'slash', 'stomp', 'meteor', 'laser', 'laser'];
+  const filtered = prev ? pool.filter((m) => m !== prev) : pool;
+  const candidates = filtered.length > 0 ? filtered : pool;
+  const raw = rng();
+  const safe = Number.isFinite(raw) ? Math.max(0, Math.min(0.999999, raw)) : 0;
+  return candidates[Math.floor(safe * candidates.length)];
+}
+
 export function initBossRaidState(
   maxHp = BOSS_RAID_CONFIG.defaultHp,
   maxTimer = BOSS_RAID_CONFIG.maxTimer,
@@ -502,14 +595,25 @@ export function initBossRaidState(
     maxTimer,
     x: 180,
     y: 340,
+    homeX: 180,
+    targetX: 180,
+    stepPhase: 0,
+    pose: 'idle',
     scale: 1,
+    lungeX: 0,
+    lungeY: 0,
+    tilt: 0,
+    squashX: 1,
+    squashY: 1,
     hitFlash: 0,
-    attackCd: 3.5,
+    attackCd: 2.2,
+    lastAttackType: null,
     attack: null,
     raiders: {},
     topRaiders: [],
     cutinTimer: 1.6,
     victoryTimer: 0,
+    defeatTimer: 0,
     mvpName: null,
     mvpDamage: 0,
   };

@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { PointerEvent, useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { Crown, Flame, Heart, Settings, Volume2, VolumeX } from 'lucide-react';
 import {
   ControlDrawer,
@@ -230,13 +230,15 @@ export default function App() {
       canvas,
       (snapshot) => {
         setHud(snapshot);
-        document.body.dataset.state = snapshot.winnerText
-          ? 'gameover'
-          : snapshot.beamActive
-            ? 'beam'
-            : snapshot.ultimateActive
-              ? 'ultimate'
-              : 'playing';
+        document.body.dataset.state = snapshot.bossRaid?.active
+          ? 'boss_raid'
+          : snapshot.winnerText
+            ? 'gameover'
+            : snapshot.beamActive
+              ? 'beam'
+              : snapshot.ultimateActive
+                ? 'ultimate'
+                : 'playing';
       },
       (nextSettings) => {
         setSettings(nextSettings);
@@ -341,10 +343,8 @@ export default function App() {
     };
   }, [settings.backgroundMode]);
 
-  const handleCanvasPointerDown = (e: PointerEvent<HTMLCanvasElement>) => {
-    const rect = e.currentTarget.getBoundingClientRect();
-    const relX = (e.clientX - rect.left) / Math.max(1, rect.width);
-    engineRef.current?.handleCanvasTap(relX);
+  const handleCanvasPointerDown = () => {
+    engineRef.current?.unlockAudio();
   };
 
   const handleToggleMute = () => {
@@ -421,7 +421,7 @@ export default function App() {
           ref={canvasRef}
           data-testid="arena-canvas"
           onPointerDown={handleCanvasPointerDown}
-          className="block h-full w-full cursor-pointer touch-none"
+          className="block h-full w-full touch-none"
         />
 
         {/* Top HUD (No backdrop-blur over live Canvas2D for smooth GPU compositing) */}
@@ -473,90 +473,222 @@ export default function App() {
             ))}
           </div>
 
-          {/* Up Next Challenger Queue */}
-          <div className="flex items-center gap-2 rounded-xl border border-white/15 bg-[#09111a]/78 px-2.5 py-1.5">
-            <span className="shrink-0 text-[9px] font-black tracking-wider text-amber-300">
-              UP NEXT
-            </span>
-            <div className="flex flex-1 items-center gap-1 overflow-hidden">
-              {hud.queue.slice(0, 7).map((name, idx) => (
-                <div
-                  key={`${name}-${idx}`}
-                  title={name}
-                  style={{ backgroundColor: colorForName(name) }}
-                  className="flex h-[22px] w-[22px] shrink-0 items-center justify-center rounded-full border-2 border-white/90 text-[9px] font-black text-white"
-                >
-                  {name.charAt(0).toUpperCase()}
-                </div>
-              ))}
-            </div>
-            <span
-              data-testid="upnext-count"
-              className="tabular-nums rounded bg-white/15 px-1.5 py-0.5 text-[9.5px] font-black text-white"
-            >
-              +{hud.queue.length}
-            </span>
-          </div>
-        </div>
-
-        {/* Left Perimeter: Top Winners & Top Gifters */}
-        <div className="pointer-events-none absolute top-[32%] left-2.5 z-15 flex w-[114px] flex-col gap-1.5">
-          <section
-            aria-label="Top Winners"
-            className="rounded-xl border border-white/15 bg-[#09111a]/80 px-2 py-1.5"
-          >
-            <div className="mb-1 border-b border-white/15 pb-1 text-[8.5px] font-black tracking-wider text-amber-300">
-              TOP WINNERS
-            </div>
-            <div className="flex flex-col gap-1">
-              {hud.leaderboard.map((row, idx) => (
-                <div
-                  key={row.name}
-                  className="flex items-center justify-between gap-1 text-[9.5px] font-bold"
-                >
-                  <div className="flex min-w-0 items-center gap-1">
-                    <span className="tabular-nums w-2.5 text-[8.5px] text-slate-400">
-                      {idx + 1}
-                    </span>
-                    <span
-                      style={{ backgroundColor: colorForName(row.name) }}
-                      className="flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded-full text-[8px] font-black text-white"
-                    >
-                      {row.name.charAt(0).toUpperCase()}
-                    </span>
-                    <span className="max-w-[54px] truncate text-slate-100">{row.name}</span>
-                  </div>
-                  <span className="tabular-nums font-black text-amber-300">{row.wins}</span>
-                </div>
-              ))}
-            </div>
-          </section>
-
-          {hud.topGifters.length > 0 && (
+          {/* Up Next Queue (Normal PvP) OR Sleek JRPG Raid Boss HP Bar */}
+          {hud.bossRaid?.active ? (
             <section
-              aria-label="Top Gifter"
-              className="rounded-xl border border-amber-300/30 bg-[#09111a]/80 px-2 py-1.5"
+              aria-label="Boss Raid HP"
+              data-testid="boss-raid-bar"
+              className={`rounded-xl border bg-[#090e18]/94 px-2.5 py-2 shadow-lg ${
+                hud.bossRaid.phase === 3
+                  ? 'border-amber-400/80'
+                  : hud.bossRaid.phase === 2
+                    ? 'border-purple-400/80'
+                    : 'border-rose-500/80'
+              }`}
             >
-              <div className="mb-1 flex items-center gap-1 border-b border-white/15 pb-1 text-[8.5px] font-black tracking-wider text-amber-200">
-                <Crown className="h-2.5 w-2.5 text-amber-300" />
-                TOP GIFTER
+              <div className="mb-1 flex items-center justify-between gap-2 text-[9px] font-black tracking-wide">
+                <span className="truncate text-rose-400">
+                  {hud.bossRaid.name} · {hud.bossRaid.title}
+                </span>
+                <span
+                  className={`shrink-0 rounded px-1.5 py-0.5 text-[8px] font-black ${
+                    hud.bossRaid.phase === 3
+                      ? 'bg-amber-500 text-slate-950'
+                      : hud.bossRaid.phase === 2
+                        ? 'bg-purple-600 text-white'
+                        : 'bg-rose-600 text-white'
+                  }`}
+                >
+                  PHASE {hud.bossRaid.phase}
+                  {hud.bossRaid.phase === 3 ? ' BERSERK' : hud.bossRaid.phase === 2 ? ' ENRAGED' : ''}
+                </span>
+                <span className="tabular-nums shrink-0 text-slate-200">
+                  {hud.bossRaid.timer}s
+                </span>
               </div>
-              <div className="flex flex-col gap-1">
-                {hud.topGifters.map((g, idx) => (
+              <div className="relative h-3 w-full overflow-hidden rounded bg-slate-800">
+                <div
+                  className={`h-full transition-[width] duration-150 ${
+                    hud.bossRaid.phase === 3
+                      ? 'bg-gradient-to-r from-orange-500 to-amber-300'
+                      : hud.bossRaid.phase === 2
+                        ? 'bg-gradient-to-r from-purple-600 to-rose-500'
+                        : 'bg-gradient-to-r from-red-600 to-rose-400'
+                  }`}
+                  style={{
+                    width: `${Math.max(0, Math.min(100, (hud.bossRaid.hp / Math.max(1, hud.bossRaid.maxHp)) * 100))}%`,
+                  }}
+                />
+                <div className="pointer-events-none absolute inset-0 grid grid-cols-5">
+                  <div className="border-r border-black/45" />
+                  <div className="border-r border-black/45" />
+                  <div className="border-r border-black/45" />
+                  <div className="border-r border-black/45" />
+                </div>
+                <span className="tabular-nums pointer-events-none absolute inset-0 flex items-center justify-center text-[8.5px] font-black text-white drop-shadow">
+                  {hud.bossRaid.hp.toLocaleString()} / {hud.bossRaid.maxHp.toLocaleString()} HP
+                </span>
+              </div>
+              <div className="mt-1.5 flex items-center justify-between gap-2 text-[8.5px] font-black">
+                <div className="flex min-w-0 flex-1 items-center gap-1.5">
+                  <span className="max-w-[54px] truncate text-orange-300">{hud.p1Name}</span>
+                  <div className="h-1.5 flex-1 overflow-hidden rounded bg-slate-800">
+                    <div
+                      className={`h-full transition-[width] duration-150 ${hud.p1Hp <= 0 ? 'bg-slate-600' : 'bg-emerald-400'}`}
+                      style={{ width: `${Math.max(0, Math.min(100, (hud.p1Hp / 1000) * 100))}%` }}
+                    />
+                  </div>
+                  <span className={`tabular-nums ${hud.p1Hp <= 0 ? 'text-rose-400' : 'text-emerald-300'}`}>
+                    {hud.p1Hp <= 0 ? 'KO' : hud.p1Hp}
+                  </span>
+                </div>
+                <div className="flex min-w-0 flex-1 items-center gap-1.5">
+                  <span className="max-w-[54px] truncate text-sky-300">{hud.p2Name}</span>
+                  <div className="h-1.5 flex-1 overflow-hidden rounded bg-slate-800">
+                    <div
+                      className={`h-full transition-[width] duration-150 ${hud.p2Hp <= 0 ? 'bg-slate-600' : 'bg-emerald-400'}`}
+                      style={{ width: `${Math.max(0, Math.min(100, (hud.p2Hp / 1000) * 100))}%` }}
+                    />
+                  </div>
+                  <span className={`tabular-nums ${hud.p2Hp <= 0 ? 'text-rose-400' : 'text-emerald-300'}`}>
+                    {hud.p2Hp <= 0 ? 'KO' : hud.p2Hp}
+                  </span>
+                </div>
+              </div>
+              <div className="mt-1 flex h-[14px] items-center justify-center text-[8.5px] font-black tracking-widest">
+                {hud.bossRaid.activeSkillLabel ? (
+                  <span className="text-rose-300">⚠ {hud.bossRaid.activeSkillLabel}</span>
+                ) : (
+                  <span className="text-slate-500">KETIK HEAL JIKA HP RENDAH</span>
+                )}
+              </div>
+            </section>
+          ) : (
+            <div className="flex items-center gap-2 rounded-xl border border-white/15 bg-[#09111a]/78 px-2.5 py-1.5">
+              <span className="shrink-0 text-[9px] font-black tracking-wider text-amber-300">
+                UP NEXT
+              </span>
+              <div className="flex flex-1 items-center gap-1 overflow-hidden">
+                {hud.queue.slice(0, 7).map((name, idx) => (
                   <div
-                    key={g.name}
-                    className="flex items-center justify-between gap-1 text-[9px] font-bold"
+                    key={`${name}-${idx}`}
+                    title={name}
+                    style={{ backgroundColor: colorForName(name) }}
+                    className="flex h-[22px] w-[22px] shrink-0 items-center justify-center rounded-full border-2 border-white/90 text-[9px] font-black text-white"
                   >
-                    <span className="max-w-[66px] truncate text-slate-100">
-                      {idx + 1}. {g.name}
-                    </span>
-                    <span className="tabular-nums font-black text-amber-300">
-                      {g.coins}
-                    </span>
+                    {name.charAt(0).toUpperCase()}
                   </div>
                 ))}
               </div>
+              <span
+                data-testid="upnext-count"
+                className="tabular-nums rounded bg-white/15 px-1.5 py-0.5 text-[9.5px] font-black text-white"
+              >
+                +{hud.queue.length}
+              </span>
+            </div>
+          )}
+        </div>
+
+        {/* Left Perimeter: Top Raiders (in Boss Raid) OR Top Winners & Top Gifters */}
+        <div
+          className={`pointer-events-none absolute left-2.5 z-15 flex w-[114px] flex-col gap-1.5 ${
+            hud.bossRaid?.active ? 'top-[22%]' : 'top-[32%]'
+          }`}
+        >
+          {hud.bossRaid?.active ? (
+            <section
+              aria-label="Top Raiders"
+              className="rounded-xl border border-rose-500/35 bg-[#09111a]/86 px-2 py-1.5"
+            >
+              <div className="mb-1 border-b border-rose-500/25 pb-1 text-[8.5px] font-black tracking-wider text-rose-300">
+                TOP RAIDERS
+              </div>
+              <div className="flex flex-col gap-1">
+                {hud.bossRaid.topRaiders.length === 0 ? (
+                  <div className="text-[8.5px] font-bold text-slate-400">
+                    Ketik gas/ult!
+                  </div>
+                ) : (
+                  hud.bossRaid.topRaiders.map((row, idx) => (
+                    <div
+                      key={row.name}
+                      className="flex items-center justify-between gap-1 text-[9.5px] font-bold"
+                    >
+                      <div className="flex min-w-0 items-center gap-1">
+                        <span className="tabular-nums w-2.5 text-[8.5px] text-amber-300">
+                          {idx + 1}
+                        </span>
+                        <span className="max-w-[56px] truncate text-slate-100">{row.name}</span>
+                      </div>
+                      <span className="tabular-nums text-[8.5px] font-black text-rose-300">
+                        {row.damage}
+                      </span>
+                    </div>
+                  ))
+                )}
+              </div>
             </section>
+          ) : (
+            <>
+              <section
+                aria-label="Top Winners"
+                className="rounded-xl border border-white/15 bg-[#09111a]/80 px-2 py-1.5"
+              >
+                <div className="mb-1 border-b border-white/15 pb-1 text-[8.5px] font-black tracking-wider text-amber-300">
+                  TOP WINNERS
+                </div>
+                <div className="flex flex-col gap-1">
+                  {hud.leaderboard.map((row, idx) => (
+                    <div
+                      key={row.name}
+                      className="flex items-center justify-between gap-1 text-[9.5px] font-bold"
+                    >
+                      <div className="flex min-w-0 items-center gap-1">
+                        <span className="tabular-nums w-2.5 text-[8.5px] text-slate-400">
+                          {idx + 1}
+                        </span>
+                        <span
+                          style={{ backgroundColor: colorForName(row.name) }}
+                          className="flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded-full text-[8px] font-black text-white"
+                        >
+                          {row.name.charAt(0).toUpperCase()}
+                        </span>
+                        <span className="max-w-[54px] truncate text-slate-100">{row.name}</span>
+                      </div>
+                      <span className="tabular-nums font-black text-amber-300">{row.wins}</span>
+                    </div>
+                  ))}
+                </div>
+              </section>
+
+              {hud.topGifters.length > 0 && (
+                <section
+                  aria-label="Top Gifter"
+                  className="rounded-xl border border-amber-300/30 bg-[#09111a]/80 px-2 py-1.5"
+                >
+                  <div className="mb-1 flex items-center gap-1 border-b border-white/15 pb-1 text-[8.5px] font-black tracking-wider text-amber-200">
+                    <Crown className="h-2.5 w-2.5 text-amber-300" />
+                    TOP GIFTER
+                  </div>
+                  <div className="flex flex-col gap-1">
+                    {hud.topGifters.map((g, idx) => (
+                      <div
+                        key={g.name}
+                        className="flex items-center justify-between gap-1 text-[9px] font-bold"
+                      >
+                        <span className="max-w-[66px] truncate text-slate-100">
+                          {idx + 1}. {g.name}
+                        </span>
+                        <span className="tabular-nums font-black text-amber-300">
+                          {g.coins}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                </section>
+              )}
+            </>
           )}
         </div>
 
@@ -860,18 +992,35 @@ export default function App() {
           </div>
 
           <div className="flex max-w-full items-center gap-1.5 truncate rounded-lg bg-[#09111a]/82 px-2.5 py-1 text-[8.5px] font-extrabold text-slate-100">
-            <span className="text-amber-300">KETIK:</span>
-            <span className="text-sky-300">ikut</span>
-            <span aria-hidden="true" className="text-slate-500">·</span>
-            <span>1 / 2</span>
-            <span aria-hidden="true" className="text-slate-500">·</span>
-            <span className="text-orange-300">gas</span>
-            <span aria-hidden="true" className="text-slate-500">·</span>
-            <span className="text-rose-300">marah</span>
-            <span aria-hidden="true" className="text-slate-500">·</span>
-            <span className="text-emerald-300">heal</span>
-            <span aria-hidden="true" className="text-slate-500">·</span>
-            <span className="text-amber-200">ult</span>
+            {hud.bossRaid?.active ? (
+              <>
+                <span className="text-rose-400">RAID:</span>
+                <span className="text-orange-300">gas</span>
+                <span aria-hidden="true" className="text-slate-500">·</span>
+                <span className="text-sky-300">tembak</span>
+                <span aria-hidden="true" className="text-slate-500">·</span>
+                <span className="text-rose-300">marah</span>
+                <span aria-hidden="true" className="text-slate-500">·</span>
+                <span className="text-amber-200">ult</span>
+                <span aria-hidden="true" className="text-slate-500">·</span>
+                <span className="text-emerald-300">heal</span>
+              </>
+            ) : (
+              <>
+                <span className="text-amber-300">KETIK:</span>
+                <span className="text-sky-300">ikut</span>
+                <span aria-hidden="true" className="text-slate-500">·</span>
+                <span>1 / 2</span>
+                <span aria-hidden="true" className="text-slate-500">·</span>
+                <span className="text-orange-300">gas</span>
+                <span aria-hidden="true" className="text-slate-500">·</span>
+                <span className="text-rose-300">marah</span>
+                <span aria-hidden="true" className="text-slate-500">·</span>
+                <span className="text-emerald-300">heal</span>
+                <span aria-hidden="true" className="text-slate-500">·</span>
+                <span className="text-amber-200">ult</span>
+              </>
+            )}
           </div>
         </div>
 

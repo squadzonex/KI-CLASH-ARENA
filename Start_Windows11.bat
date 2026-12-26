@@ -25,9 +25,12 @@ if not exist "node_modules" (
   )
 )
 
-echo [2/3] Menyiapkan build aplikasi...
-if not exist "dist" (
-  call npm run build
+echo [2/3] Menyiapkan build aplikasi terbaru...
+call npm run build
+if %ERRORLEVEL% NEQ 0 (
+  echo [ERROR] Gagal menjalankan npm run build.
+  pause
+  exit /b 1
 )
 
 echo [3/3] Menjalankan server lokal di port 3000...
@@ -42,5 +45,5 @@ echo Biarkan jendela ini tetap terbuka selama siaran TikTok Live berlangsung.
 echo.
 
 set NODE_ENV=production
-node server.ts
+call npx tsx server.ts
 pause

@@ -307,6 +307,124 @@ export function ControlDrawer({
             </form>
           </section>
 
+          {/* Boss Raid Co-op System (prominently placed for instant 1-click launch) */}
+          <section className="rounded-xl border border-rose-500/45 bg-gradient-to-br from-rose-950/65 via-slate-900 to-purple-950/65 p-2">
+            <div className="flex items-center justify-between pb-1.5">
+              <div className="flex items-center gap-1.5">
+                <Skull className="h-3.5 w-3.5 text-rose-400" />
+                <span className="font-anime text-[11px] font-black tracking-wide text-rose-200">
+                  MODE BOSS RAID CO-OP
+                </span>
+              </div>
+              {hud.bossRaid?.active && (
+                <span className="animate-pulse rounded bg-rose-600 px-1.5 py-0.5 text-[8.5px] font-black text-white">
+                  PHASE {hud.bossRaid.phase}
+                </span>
+              )}
+            </div>
+
+            {hud.bossRaid?.active ? (
+              <div className="flex flex-col gap-1.5">
+                <div className="flex items-center justify-between text-[10px] font-bold text-slate-300">
+                  <span>{hud.bossRaid.name}</span>
+                  <span className="tabular-nums font-mono font-extrabold text-rose-300">
+                    {hud.bossRaid.hp.toLocaleString()} / {hud.bossRaid.maxHp.toLocaleString()} HP
+                  </span>
+                </div>
+                <div className="h-2 w-full overflow-hidden rounded-full bg-slate-800">
+                  <div
+                    className="h-full bg-gradient-to-r from-amber-400 via-rose-500 to-purple-500 transition-all duration-200"
+                    style={{
+                      width: `${Math.max(0, Math.min(100, (hud.bossRaid.hp / Math.max(1, hud.bossRaid.maxHp)) * 100))}%`,
+                    }}
+                  />
+                </div>
+                {hud.bossRaid.topRaiders?.[0] && (
+                  <div className="flex items-center gap-1 text-[9.5px] font-semibold text-amber-200">
+                    <Crown className="h-3 w-3 shrink-0 text-amber-300" />
+                    <span className="truncate">
+                      Top: <span className="font-bold">{hud.bossRaid.topRaiders[0].name}</span> ({hud.bossRaid.topRaiders[0].damage.toLocaleString()} DMG)
+                    </span>
+                  </div>
+                )}
+                <div className="grid grid-cols-2 gap-1.5 pt-0.5">
+                  <button
+                    type="button"
+                    onClick={() => onAttackBossRaid?.('Host', 250)}
+                    className="flex cursor-pointer items-center justify-center gap-1 rounded-lg bg-rose-500 px-2 py-1.5 text-[10px] font-black text-white transition hover:bg-rose-400 active:scale-95"
+                  >
+                    <Flame className="h-3 w-3" />
+                    Serang (-250)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onAttackBossRaid?.('Mega Fan', 1000)}
+                    className="flex cursor-pointer items-center justify-center gap-1 rounded-lg bg-purple-600 px-2 py-1.5 text-[10px] font-black text-white transition hover:bg-purple-500 active:scale-95"
+                  >
+                    <Zap className="h-3 w-3" />
+                    Co-op Ult (-1000)
+                  </button>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    onStopBossRaid?.();
+                    onClose();
+                  }}
+                  className="cursor-pointer rounded-lg border border-slate-700 bg-slate-800/80 px-2 py-1 text-[10px] font-bold text-slate-300 transition hover:bg-slate-700"
+                >
+                  Hentikan Boss Raid
+                </button>
+              </div>
+            ) : (
+              <div className="flex flex-col gap-1.5">
+                <div className="grid grid-cols-3 gap-1">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onStartBossRaid?.(3000);
+                      onClose();
+                    }}
+                    className="cursor-pointer rounded-lg border border-amber-400/50 bg-amber-950/60 px-1 py-1 text-center text-[9.5px] font-bold text-amber-200 transition hover:bg-amber-900 active:scale-95"
+                  >
+                    3K HP
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onStartBossRaid?.(6000);
+                      onClose();
+                    }}
+                    className="cursor-pointer rounded-lg border border-rose-500/50 bg-rose-950/60 px-1 py-1 text-center text-[9.5px] font-bold text-rose-200 transition hover:bg-rose-900 active:scale-95"
+                  >
+                    6K HP
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onStartBossRaid?.(10000);
+                      onClose();
+                    }}
+                    className="cursor-pointer rounded-lg border border-purple-500/50 bg-purple-950/60 px-1 py-1 text-center text-[9.5px] font-bold text-purple-200 transition hover:bg-purple-900 active:scale-95"
+                  >
+                    10K HP
+                  </button>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    onStartBossRaid?.();
+                    onClose();
+                  }}
+                  className="font-anime flex cursor-pointer items-center justify-center gap-1.5 rounded-lg bg-gradient-to-r from-rose-600 to-purple-600 px-2 py-1.5 text-xs font-black text-white shadow-md transition hover:brightness-110 active:scale-95"
+                >
+                  <Skull className="h-3.5 w-3.5" />
+                  PANGGIL BOSS RAID VOIDRAX
+                </button>
+              </div>
+            )}
+          </section>
+
           <section className="flex flex-col gap-1.5 rounded-xl border border-slate-700/60 bg-slate-900/85 p-2">
             <div className="flex items-center justify-between">
               <span className="text-[10px] font-bold tracking-wide text-slate-300">
@@ -499,122 +617,6 @@ export function ControlDrawer({
               <Flame className="h-4 w-4" />
               BEAM CLASH!
             </button>
-
-            {/* Boss Raid Co-op System */}
-            <div className="mt-2 rounded-xl border border-rose-500/40 bg-gradient-to-br from-rose-950/60 via-slate-900 to-purple-950/60 p-2.5">
-              <div className="flex items-center justify-between pb-1.5">
-                <div className="flex items-center gap-1.5">
-                  <Skull className="h-4 w-4 text-rose-400" />
-                  <span className="font-anime text-xs font-black tracking-wide text-rose-200">
-                    MODE BOSS RAID CO-OP
-                  </span>
-                </div>
-                {hud.bossRaid?.active && (
-                  <span className="animate-pulse rounded bg-rose-600 px-1.5 py-0.5 text-[9px] font-black text-white">
-                    PHASE {hud.bossRaid.phase}
-                  </span>
-                )}
-              </div>
-
-              {hud.bossRaid?.active ? (
-                <div className="flex flex-col gap-2">
-                  <div className="flex items-center justify-between text-[10px] font-bold text-slate-300">
-                    <span>{hud.bossRaid.name} ({hud.bossRaid.title})</span>
-                    <span className="tabular-nums font-mono text-rose-300 font-extrabold">
-                      {hud.bossRaid.hp} / {hud.bossRaid.maxHp} HP
-                    </span>
-                  </div>
-                  <div className="h-2 w-full overflow-hidden rounded-full bg-slate-800">
-                    <div
-                      className="h-full bg-gradient-to-r from-amber-400 via-rose-500 to-purple-500 transition-all duration-200"
-                      style={{
-                        width: `${Math.max(0, Math.min(100, (hud.bossRaid.hp / hud.bossRaid.maxHp) * 100))}%`,
-                      }}
-                    />
-                  </div>
-                  {hud.bossRaid.topRaiders?.[0] && (
-                    <div className="text-[9.5px] text-amber-200 font-semibold">
-                      👑 Top Raider: <span className="font-bold">{hud.bossRaid.topRaiders[0].name}</span> ({hud.bossRaid.topRaiders[0].damage.toLocaleString()} DMG)
-                    </div>
-                  )}
-                  <div className="grid grid-cols-2 gap-1.5 pt-1">
-                    <button
-                      type="button"
-                      onClick={() => onAttackBossRaid?.('Host', 250)}
-                      className="cursor-pointer rounded-lg bg-rose-500 px-2 py-1.5 text-[10px] font-black text-white transition hover:bg-rose-400 active:scale-95"
-                    >
-                      💥 Serang (+250 DMG)
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => onAttackBossRaid?.('Mega Fan', 1000)}
-                      className="cursor-pointer rounded-lg bg-purple-600 px-2 py-1.5 text-[10px] font-black text-white transition hover:bg-purple-500 active:scale-95"
-                    >
-                      ⚡ Co-op Ult (+1000 DMG)
-                    </button>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      onStopBossRaid?.();
-                      onClose();
-                    }}
-                    className="mt-1 cursor-pointer rounded-lg border border-slate-700 bg-slate-800/80 px-2 py-1 text-[10px] font-bold text-slate-300 transition hover:bg-slate-700"
-                  >
-                    Hentikan Boss Raid
-                  </button>
-                </div>
-              ) : (
-                <div className="flex flex-col gap-2">
-                  <p className="text-[9.5px] leading-tight text-slate-300">
-                    Panggil monster raksasa Voidrax ke panggung! Seluruh chat penonton live otomatis bekerja sama menyerang boss hingga musnah.
-                  </p>
-                  <div className="grid grid-cols-3 gap-1">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        onStartBossRaid?.(3000);
-                        onClose();
-                      }}
-                      className="cursor-pointer rounded-lg border border-amber-400/50 bg-amber-950/60 px-1.5 py-1.5 text-center text-[10px] font-bold text-amber-200 transition hover:bg-amber-900 active:scale-95"
-                    >
-                      Normal (3K HP)
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        onStartBossRaid?.(6000);
-                        onClose();
-                      }}
-                      className="cursor-pointer rounded-lg border border-rose-500/50 bg-rose-950/60 px-1.5 py-1.5 text-center text-[10px] font-bold text-rose-200 transition hover:bg-rose-900 active:scale-95"
-                    >
-                      Hard (6K HP)
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        onStartBossRaid?.(10000);
-                        onClose();
-                      }}
-                      className="cursor-pointer rounded-lg border border-purple-500/50 bg-purple-950/60 px-1.5 py-1.5 text-center text-[10px] font-bold text-purple-200 transition hover:bg-purple-900 active:scale-95"
-                    >
-                      Epic (10K HP)
-                    </button>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      onStartBossRaid?.();
-                      onClose();
-                    }}
-                    className="font-anime flex cursor-pointer items-center justify-center gap-1.5 rounded-lg bg-gradient-to-r from-rose-600 to-purple-600 px-2 py-2 text-xs font-black text-white shadow-md transition hover:brightness-110 active:scale-95"
-                  >
-                    <Skull className="h-4 w-4" />
-                    PANGGIL BOSS RAID VOIDRAX
-                  </button>
-                </div>
-              )}
-            </div>
           </section>
         </>
       )}

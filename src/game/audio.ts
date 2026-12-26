@@ -1,6 +1,7 @@
 export type BgmIntensity = 0 | 1 | 2;
+export type BgmMode = 'duel' | 'boss';
 
-// Energetic anime battle minor progression (D minor -> Bb -> C -> A) in Hz
+// Energetic shonen anime duel progression (D minor -> Bb -> C -> A) in Hz
 const BASS_PATTERNS: Record<BgmIntensity, number[]> = {
   0: [73.42, 73.42, 87.31, 73.42, 58.27, 58.27, 65.41, 65.41, 73.42, 73.42, 87.31, 98.0, 65.41, 65.41, 55.0, 65.41],
   1: [73.42, 146.83, 73.42, 87.31, 58.27, 116.54, 65.41, 130.81, 73.42, 146.83, 98.0, 87.31, 65.41, 130.81, 55.0, 110.0],
@@ -13,6 +14,19 @@ const LEAD_PATTERNS: Record<BgmIntensity, number[]> = {
   2: [587.33, 698.46, 880.0, 783.99, 698.46, 587.33, 783.99, 880.0, 1046.5, 880.0, 783.99, 698.46, 659.25, 783.99, 880.0, 1046.5],
 };
 
+// Dark ominous Raid Boss progression (C Phrygian dominant: C2 -> Db2 -> G2 -> B1) in Hz
+const BOSS_BASS_PATTERNS: Record<BgmIntensity, number[]> = {
+  0: [65.41, 0, 65.41, 69.3, 65.41, 0, 61.74, 0, 65.41, 0, 77.78, 69.3, 65.41, 0, 98.0, 69.3],
+  1: [65.41, 65.41, 69.3, 65.41, 65.41, 77.78, 69.3, 61.74, 65.41, 65.41, 98.0, 69.3, 77.78, 69.3, 65.41, 61.74],
+  2: [65.41, 130.81, 65.41, 69.3, 65.41, 155.56, 69.3, 61.74, 65.41, 130.81, 98.0, 103.83, 98.0, 77.78, 69.3, 61.74],
+};
+
+const BOSS_LEAD_PATTERNS: Record<BgmIntensity, number[]> = {
+  0: [261.63, 0, 0, 277.18, 0, 0, 246.94, 0, 261.63, 0, 311.13, 0, 277.18, 0, 246.94, 0],
+  1: [261.63, 277.18, 311.13, 277.18, 261.63, 0, 246.94, 261.63, 392.0, 369.99, 311.13, 277.18, 261.63, 246.94, 277.18, 0],
+  2: [523.25, 554.37, 622.25, 554.37, 523.25, 493.88, 523.25, 622.25, 783.99, 739.99, 622.25, 554.37, 523.25, 493.88, 415.3, 392.0],
+};
+
 class AnimeAudioFX {
   private ctx: AudioContext | null = null;
   private noiseBuffer: AudioBuffer | null = null;
@@ -20,6 +34,7 @@ class AnimeAudioFX {
   private bgmTimer: number | null = null;
   private bgmStep = 0;
   private bgmIntensity: BgmIntensity = 0;
+  private bgmMode: BgmMode = 'duel';
   public bgmEnabled = true;
   public announcerEnabled = true;
   public muted = false;
@@ -76,6 +91,19 @@ class AnimeAudioFX {
     }
   }
 
+  public setBgmMode(mode: BgmMode): void {
+    if (this.bgmMode !== mode) {
+      this.bgmMode = mode;
+      this.bgmStep = 0;
+      this.updateBgmGain();
+      if (this.bgmTimer !== null) {
+        window.clearInterval(this.bgmTimer);
+        this.bgmTimer = null;
+        this.syncBgmLoop();
+      }
+    }
+  }
+
   public setBgmIntensity(level: BgmIntensity): void {
     if (this.bgmIntensity !== level) {
       this.bgmIntensity = level;
@@ -89,7 +117,8 @@ class AnimeAudioFX {
 
   private updateBgmGain(): void {
     if (!this.ctx || !this.bgmGain) return;
-    const target = this.muted || !this.bgmEnabled ? 0 : this.bgmIntensity === 2 ? 0.28 : 0.22;
+    const base = this.bgmMode === 'boss' ? 0.3 : this.bgmIntensity === 2 ? 0.27 : 0.22;
+    const target = this.muted || !this.bgmEnabled ? 0 : base;
     try {
       this.bgmGain.gain.setTargetAtTime(target, this.ctx.currentTime, 0.06);
     } catch {
@@ -107,7 +136,18 @@ class AnimeAudioFX {
       return;
     }
     if (this.bgmTimer !== null) return;
-    const stepMs = this.bgmIntensity === 2 ? 128 : this.bgmIntensity === 1 ? 145 : 165;
+    const stepMs =
+      this.bgmMode === 'boss'
+        ? this.bgmIntensity === 2
+          ? 142
+          : this.bgmIntensity === 1
+            ? 158
+            : 185
+        : this.bgmIntensity === 2
+          ? 126
+          : this.bgmIntensity === 1
+            ? 145
+            : 165;
     this.bgmTimer = window.setInterval(() => this.tickBgm(), stepMs);
   }
 
@@ -119,10 +159,15 @@ class AnimeAudioFX {
     const step = this.bgmStep % 16;
     this.bgmStep += 1;
 
+    if (this.bgmMode === 'boss') {
+      this.tickBossBgm(now, step);
+      return;
+    }
+
     const bassFreq = BASS_PATTERNS[this.bgmIntensity][step];
     const leadFreq = LEAD_PATTERNS[this.bgmIntensity][step];
 
-    // Driving anime bass synth
+    // Driving anime duel bass synth
     try {
       const osc = this.ctx.createOscillator();
       const filter = this.ctx.createBiquadFilter();
@@ -130,9 +175,9 @@ class AnimeAudioFX {
       osc.type = 'sawtooth';
       osc.frequency.setValueAtTime(bassFreq, now);
       filter.type = 'lowpass';
-      filter.frequency.setValueAtTime(this.bgmIntensity === 2 ? 980 : 620, now);
+      filter.frequency.setValueAtTime(this.bgmIntensity === 2 ? 1050 : 680, now);
       gain.gain.setValueAtTime(0.001, now);
-      gain.gain.linearRampToValueAtTime(0.11, now + 0.01);
+      gain.gain.linearRampToValueAtTime(0.105, now + 0.01);
       gain.gain.exponentialRampToValueAtTime(0.001, now + 0.13);
       osc.connect(filter);
       filter.connect(gain);
@@ -145,14 +190,31 @@ class AnimeAudioFX {
         const kOsc = this.ctx.createOscillator();
         const kGain = this.ctx.createGain();
         kOsc.type = 'sine';
-        kOsc.frequency.setValueAtTime(115, now);
-        kOsc.frequency.exponentialRampToValueAtTime(34, now + 0.09);
-        kGain.gain.setValueAtTime(0.18, now);
-        kGain.gain.exponentialRampToValueAtTime(0.001, now + 0.1);
+        kOsc.frequency.setValueAtTime(120, now);
+        kOsc.frequency.exponentialRampToValueAtTime(36, now + 0.085);
+        kGain.gain.setValueAtTime(0.17, now);
+        kGain.gain.exponentialRampToValueAtTime(0.001, now + 0.095);
         kOsc.connect(kGain);
         kGain.connect(this.bgmGain);
         kOsc.start(now);
-        kOsc.stop(now + 0.11);
+        kOsc.stop(now + 0.1);
+      }
+
+      // Crisp hi-hat tick on offbeats for bright anime rock groove
+      if (step % 2 === 1 && this.noiseBuffer) {
+        const hSrc = this.ctx.createBufferSource();
+        hSrc.buffer = this.noiseBuffer;
+        const hp = this.ctx.createBiquadFilter();
+        hp.type = 'highpass';
+        hp.frequency.value = 5200;
+        const hGain = this.ctx.createGain();
+        hGain.gain.setValueAtTime(0.025, now);
+        hGain.gain.exponentialRampToValueAtTime(0.001, now + 0.035);
+        hSrc.connect(hp);
+        hp.connect(hGain);
+        hGain.connect(this.bgmGain);
+        hSrc.start(now);
+        hSrc.stop(now + 0.04);
       }
 
       // Tight snare snap on beats 4 & 12
@@ -178,7 +240,7 @@ class AnimeAudioFX {
         const lGain = this.ctx.createGain();
         lOsc.type = this.bgmIntensity === 2 ? 'square' : 'triangle';
         lOsc.frequency.setValueAtTime(leadFreq, now);
-        const vol = this.bgmIntensity === 2 ? 0.065 : 0.075;
+        const vol = this.bgmIntensity === 2 ? 0.062 : 0.075;
         lGain.gain.setValueAtTime(0.001, now);
         lGain.gain.linearRampToValueAtTime(vol, now + 0.012);
         lGain.gain.exponentialRampToValueAtTime(0.001, now + 0.14);
@@ -186,6 +248,117 @@ class AnimeAudioFX {
         lGain.connect(this.bgmGain);
         lOsc.start(now);
         lOsc.stop(now + 0.15);
+      }
+    } catch {
+      // Safe no-op
+    }
+  }
+
+  private tickBossBgm(now: number, step: number): void {
+    if (!this.ctx || !this.bgmGain) return;
+    const bassFreq = BOSS_BASS_PATTERNS[this.bgmIntensity][step];
+    const leadFreq = BOSS_LEAD_PATTERNS[this.bgmIntensity][step];
+
+    try {
+      // Menacing low brass/sub-drone on bar starts (0 & 8)
+      if (step === 0 || step === 8) {
+        const drone = this.ctx.createOscillator();
+        const dFilter = this.ctx.createBiquadFilter();
+        const dGain = this.ctx.createGain();
+        drone.type = 'sawtooth';
+        drone.frequency.setValueAtTime(step === 0 ? 65.41 : 61.74, now);
+        dFilter.type = 'lowpass';
+        dFilter.frequency.setValueAtTime(240, now);
+        dGain.gain.setValueAtTime(0.001, now);
+        dGain.gain.linearRampToValueAtTime(0.095, now + 0.08);
+        dGain.gain.exponentialRampToValueAtTime(0.001, now + 0.92);
+        drone.connect(dFilter);
+        dFilter.connect(dGain);
+        dGain.connect(this.bgmGain);
+        drone.start(now);
+        drone.stop(now + 0.95);
+      }
+
+      // Heavy distorted chug bass
+      if (bassFreq > 0) {
+        const osc = this.ctx.createOscillator();
+        const filter = this.ctx.createBiquadFilter();
+        const gain = this.ctx.createGain();
+        osc.type = 'sawtooth';
+        osc.frequency.setValueAtTime(bassFreq, now);
+        filter.type = 'lowpass';
+        filter.frequency.setValueAtTime(this.bgmIntensity === 2 ? 540 : 380, now);
+        filter.Q.value = 3.2;
+        gain.gain.setValueAtTime(0.001, now);
+        gain.gain.linearRampToValueAtTime(0.13, now + 0.008);
+        gain.gain.exponentialRampToValueAtTime(0.001, now + 0.145);
+        osc.connect(filter);
+        filter.connect(gain);
+        gain.connect(this.bgmGain);
+        osc.start(now);
+        osc.stop(now + 0.155);
+      }
+
+      // Heavy timpani / war-drum double-kick in Phase 2/3
+      const doubleKick =
+        step % 4 === 0 ||
+        (this.bgmIntensity >= 1 && (step === 2 || step === 10 || step === 14)) ||
+        (this.bgmIntensity === 2 && (step === 6 || step === 11));
+      if (doubleKick) {
+        const kOsc = this.ctx.createOscillator();
+        const kGain = this.ctx.createGain();
+        kOsc.type = 'sine';
+        kOsc.frequency.setValueAtTime(86, now);
+        kOsc.frequency.exponentialRampToValueAtTime(24, now + 0.13);
+        kGain.gain.setValueAtTime(step % 4 === 0 ? 0.24 : 0.16, now);
+        kGain.gain.exponentialRampToValueAtTime(0.001, now + 0.15);
+        kOsc.connect(kGain);
+        kGain.connect(this.bgmGain);
+        kOsc.start(now);
+        kOsc.stop(now + 0.16);
+      }
+
+      // Heavy metallic anvil/snare slam on beats 4 & 12
+      if ((step === 4 || step === 12) && this.noiseBuffer) {
+        const sSrc = this.ctx.createBufferSource();
+        sSrc.buffer = this.noiseBuffer;
+        const bp = this.ctx.createBiquadFilter();
+        bp.type = 'bandpass';
+        bp.frequency.value = 680;
+        bp.Q.value = 1.6;
+        const sGain = this.ctx.createGain();
+        sGain.gain.setValueAtTime(0.14, now);
+        sGain.gain.exponentialRampToValueAtTime(0.001, now + 0.15);
+        sSrc.connect(bp);
+        bp.connect(sGain);
+        sGain.connect(this.bgmGain);
+        sSrc.start(now);
+        sSrc.stop(now + 0.16);
+      }
+
+      // Dissonant gothic organ / choir lead ostinato
+      if (leadFreq > 0) {
+        const lOsc = this.ctx.createOscillator();
+        const lOsc2 = this.ctx.createOscillator();
+        const lFilter = this.ctx.createBiquadFilter();
+        const lGain = this.ctx.createGain();
+        lOsc.type = 'sawtooth';
+        lOsc2.type = 'square';
+        lOsc.frequency.setValueAtTime(leadFreq, now);
+        lOsc2.frequency.setValueAtTime(leadFreq * 1.006, now);
+        lFilter.type = 'lowpass';
+        lFilter.frequency.setValueAtTime(this.bgmIntensity === 2 ? 1500 : 950, now);
+        lGain.gain.setValueAtTime(0.001, now);
+        lGain.gain.linearRampToValueAtTime(0.055, now + 0.018);
+        lGain.gain.exponentialRampToValueAtTime(0.001, now + 0.18);
+        lOsc.connect(lFilter);
+        lOsc2.connect(lFilter);
+        lFilter.connect(lGain);
+        lGain.connect(this.bgmGain);
+        lOsc.start(now);
+        lOsc2.start(now);
+        lOsc.stop(now + 0.19);
+        lOsc2.stop(now + 0.19);
       }
     } catch {
       // Safe no-op
@@ -388,13 +561,37 @@ class AnimeAudioFX {
     this.noise(0.35, 0.16, 850, 110);
   }
 
+  public bossPunch(): void {
+    this.tone(95, 'sawtooth', 0.26, 0.15, 24);
+    this.tone(62, 'sine', 0.34, 0.18, 18);
+    this.noise(0.22, 0.16, 1200, 140);
+  }
+
+  public bossSlash(): void {
+    this.noise(0.14, 0.15, 2600, 380);
+    this.tone(540, 'sawtooth', 0.16, 0.09, 120);
+    this.noise(0.14, 0.14, 2100, 320, 0.06);
+  }
+
+  public bossLaser(): void {
+    this.tone(110, 'sawtooth', 0.72, 0.15, 38);
+    this.tone(330, 'square', 0.66, 0.08, 72);
+    this.noise(0.62, 0.15, 1600, 180);
+  }
+
+  public raidFailHorn(): void {
+    this.tone(130.81, 'sawtooth', 0.52, 0.13, 123.47);
+    this.tone(98.0, 'sawtooth', 0.85, 0.14, 65.41, 0.28);
+    this.noise(0.65, 0.12, 420, 95, 0.25);
+  }
+
   public announcerGong(): void {
     this.tone(587.33, 'triangle', 0.45, 0.09, 293.66);
     this.tone(880.0, 'sine', 0.35, 0.07, 440.0, 0.03);
   }
 
   public announce(
-    cue: 'boss_incoming' | 'boss_defeated' | 'ko' | 'beam_clash' | 'ultimate' | 'super',
+    cue: 'boss_incoming' | 'boss_defeated' | 'raid_failed' | 'ko' | 'beam_clash' | 'ultimate' | 'super',
     label?: string,
   ): void {
     if (this.muted || !this.announcerEnabled) return;
@@ -406,6 +603,8 @@ class AnimeAudioFX {
     } else if (cue === 'boss_defeated') {
       this.winFanfare();
       this.announcerGong();
+    } else if (cue === 'raid_failed') {
+      this.raidFailHorn();
     } else if (cue === 'ko') {
       this.announcerGong();
     } else if (cue === 'beam_clash') {
@@ -425,6 +624,9 @@ class AnimeAudioFX {
             break;
           case 'boss_defeated':
             text = `Raid Cleared! Victory to ${label || 'Raiders'}!`;
+            break;
+          case 'raid_failed':
+            text = 'Raid Failed! Voidrax wins!';
             break;
           case 'ko':
             text = `${label || 'Winner'}! K.O.!`;

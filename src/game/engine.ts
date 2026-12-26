@@ -3,6 +3,7 @@ import { renderArena } from './renderer';
 import {
   ALL_STYLE_KEYS,
   ARENA_META,
+  BOSS_ATTACK_META,
   BOSS_RAID_CONFIG,
   DEFAULT_NAMES,
   DEFAULT_STUDIO_SETTINGS,
@@ -30,6 +31,7 @@ import {
   parseIncomingEvent,
   pickHueShiftForViewer,
   pickNextArenaTheme,
+  pickNextBossAttack,
   pickNextMeleeAction,
   pickStyleForViewer,
   pushBeamRatio,
@@ -55,6 +57,7 @@ import {
 import {
   ArenaWorld,
   BackgroundMode,
+  BossPoseKey,
   ChatHypeState,
   ChatLogItem,
   CommanderWelcome,
@@ -161,6 +164,11 @@ export class KiClashEngine {
   private claimedSides = new Set<FighterSide>();
   private viewerCommandCounts = new Map<string, number>();
   private roundsPlayed = 0;
+  private raidAutoAttackCd = 0.85;
+  private raidNextActor: FighterSide = 'p1';
+  private bossWalkTimer = 0.8;
+  private bossStepDustCd = 0;
+  private strikeAlt: Record<FighterSide, number> = { p1: 0, p2: 0 };
 
   private settings: StudioSettings;
   private queue: string[] = ['Sora', 'Ruby', 'Zane', 'Nia', 'Leo', 'Hana'];
@@ -327,6 +335,10 @@ export class KiClashEngine {
       f.targetY = Math.min(newFloorY, f.targetY + dy);
       f.x = Math.max(46, Math.min(w - 46, f.x));
     }
+    if (this.world.bossRaid) {
+      this.world.bossRaid.x = w * 0.72;
+      this.world.bossRaid.y = newFloorY;
+    }
     this.world.camera.x = w * 0.5;
     this.world.camera.y = h * 0.5;
     this.world.camera.targetX = w * 0.5;
@@ -408,28 +420,13 @@ export class KiClashEngine {
     this.emitHud();
   }
 
-  public handleCanvasTap(relX: number): void {
+  public unlockAudio(): void {
     AudioFX.unlock();
-    if (this.world.bossRaid && this.world.bossRaid.active && this.world.bossRaid.hp > 0) {
-      this.attackBossRaid('Host Tap', 75, 'melee');
-      return;
-    }
-    const { beamClash, koBanner, p1, p2, floorY } = this.world;
-    if (!beamClash || koBanner || beamClash.phase !== 'firing') return;
+  }
 
-    if (relX < 0.5) {
-      beamClash.ratio = pushBeamRatio(beamClash.ratio, 'p1', 0.085);
-      this.spawnSparks(p1.x + 42, floorY - 72, p1.style.spark, 10, 210, true);
-      this.spawnDust(p1.x, floorY, -1, 2);
-      this.spawnShockRing(p1.x + 42, floorY - 72, p1.style.spark, 18, 42, 3.2);
-    } else {
-      beamClash.ratio = pushBeamRatio(beamClash.ratio, 'p2', 0.085);
-      this.spawnSparks(p2.x - 42, floorY - 72, p2.style.spark, 10, 210, true);
-      this.spawnDust(p2.x, floorY, 1, 2);
-      this.spawnShockRing(p2.x - 42, floorY - 72, p2.style.spark, 18, 42, 3.2);
-    }
-    this.addTrauma(0.28);
-    this.emitHud();
+  public handleCanvasTap(_relX: number): void {
+    // TikTok LIVE games only support viewer chat/gift/like commands — tapping only unlocks host audio.
+    AudioFX.unlock();
   }
 
   public toggleMute(): boolean {
@@ -552,18 +549,23 @@ export class KiClashEngine {
     const res = advanceLikeGoal(this.likeGoal, count);
     this.likeGoal = res.next;
     if (res.triggered) {
-      const side: FighterSide =
-        this.votes.p1 > this.votes.p2
-          ? 'p1'
-          : this.votes.p2 > this.votes.p1
-            ? 'p2'
-            : Math.random() < 0.5
-              ? 'p1'
-              : 'p2';
-      this.pushNotif(`LIKE GOAL ${res.next.target}! BONUS COMBO!`, '#e11d48');
-      this.triggerPowerUp(side, 'LIKE BONUS');
-      if (!this.world.beamClash && !this.world.ultimateSeq) {
-        this.triggerMidAirFlurry('LIKE COMBO');
+      if (this.world.bossRaid && this.world.bossRaid.active && this.world.bossRaid.hp > 0) {
+        this.pushNotif(`LIKE GOAL ${res.next.target}! SERANGAN CO-OP!`, '#e11d48');
+        this.attackBossRaid(user || 'LIKE SQUAD', 360, 'ultimate');
+      } else {
+        const side: FighterSide =
+          this.votes.p1 > this.votes.p2
+            ? 'p1'
+            : this.votes.p2 > this.votes.p1
+              ? 'p2'
+              : Math.random() < 0.5
+                ? 'p1'
+                : 'p2';
+        this.pushNotif(`LIKE GOAL ${res.next.target}! BONUS COMBO!`, '#e11d48');
+        this.triggerPowerUp(side, 'LIKE BONUS');
+        if (!this.world.beamClash && !this.world.ultimateSeq) {
+          this.triggerMidAirFlurry('LIKE COMBO');
+        }
       }
     } else if (user) {
       this.pushNotif(`${user} +${count} Likes`, '#be123c');
@@ -698,10 +700,15 @@ export class KiClashEngine {
     const res = advanceChatHype(this.chatHype, 1);
     this.chatHype = res.next;
     if (res.triggered && !this.world.koBanner) {
-      this.pushNotif(`CHAT HYPE PENUH! DUEL BONUS!`, '#d97706');
-      this.spawnArenaOrb(Math.random() < 0.5 ? 'rage' : 'ki');
-      if (!this.world.beamClash && !this.world.ultimateSeq && !this.world.flurryClash) {
-        this.triggerMidAirFlurry(sender || 'CHAT HYPE');
+      if (this.world.bossRaid && this.world.bossRaid.active && this.world.bossRaid.hp > 0) {
+        this.pushNotif(`CHAT HYPE PENUH! COMBO RAID!`, '#d97706');
+        this.attackBossRaid(sender || 'CHAT HYPE', 260, 'ultimate');
+      } else {
+        this.pushNotif(`CHAT HYPE PENUH! DUEL BONUS!`, '#d97706');
+        this.spawnArenaOrb(Math.random() < 0.5 ? 'rage' : 'ki');
+        if (!this.world.beamClash && !this.world.ultimateSeq && !this.world.flurryClash) {
+          this.triggerMidAirFlurry(sender || 'CHAT HYPE');
+        }
       }
     }
   }
@@ -740,7 +747,42 @@ export class KiClashEngine {
     const streak = (this.viewerCommandCounts.get(userKey) || 0) + 1;
     this.viewerCommandCounts.set(userKey, streak);
 
-    if (this.world.bossRaid && this.world.bossRaid.active && this.world.bossRaid.hp > 0) {
+    if (this.world.bossRaid && this.world.bossRaid.active && this.world.bossRaid.hp > 0 && this.world.bossRaid.defeatTimer <= 0) {
+      if (cmd.kind === 'heal') {
+        let revivedAny = false;
+        for (const f of [this.world.p1, this.world.p2]) {
+          if (f.state === 'ko') {
+            f.state = 'idle';
+            f.hp = Math.min(f.maxHp, 380);
+            f.stateTimer = 0.25;
+            revivedAny = true;
+            this.spawnSparks(f.x, f.y - 54, '#34d399', 16, 220, true);
+            this.spawnShockRing(f.x, f.y - 42, '#34d399', 48, 48, 3);
+            this.addFloatText(f.x, f.y - 108, 'REVIVE +380!', '#6ee7b7', 16);
+          } else {
+            const healAmt = 200;
+            f.hp = Math.min(f.maxHp, f.hp + healAmt);
+            this.spawnSparks(f.x, f.y - 54, '#34d399', 10, 170, true);
+            this.addFloatText(f.x, f.y - 100, `+${healAmt} HP`, '#6ee7b7', 14);
+          }
+        }
+        AudioFX.heal();
+        this.pushChatLog(
+          user,
+          cleanText,
+          revivedAny ? 'REVIVE!' : 'HEAL TIM',
+          '#34d399',
+          undefined,
+          streak,
+        );
+        if (revivedAny) {
+          this.pushNotif(`${user} membangkitkan vanguard!`, '#10b981');
+        }
+        this.bumpChatHype(user);
+        this.emitHud();
+        return;
+      }
+
       const raidDmg = resolveChatRaidDamage(cmd.kind);
       this.attackBossRaid(user, raidDmg, cmd.kind === 'ultimate' ? 'ultimate' : 'ki');
       this.pushChatLog(user, cleanText, `RAID -${raidDmg}`, '#f43f5e', undefined, streak);
@@ -1253,6 +1295,11 @@ export class KiClashEngine {
             mvpName: this.world.bossRaid.mvpName,
             mvpDamage: this.world.bossRaid.mvpDamage,
             victory: this.world.bossRaid.victoryTimer > 0,
+            defeated: this.world.bossRaid.defeatTimer > 0,
+            activeSkillLabel:
+              this.world.bossRaid.attack && this.world.bossRaid.attack.active
+                ? BOSS_ATTACK_META[this.world.bossRaid.attack.type].label
+                : null,
           }
         : null,
       winnerText: koBanner ? koBanner.text : null,
@@ -1653,22 +1700,47 @@ export class KiClashEngine {
   public startBossRaid(customHp?: number): void {
     AudioFX.unlock();
     const hp = typeof customHp === 'number' && customHp > 0 ? customHp : BOSS_RAID_CONFIG.defaultHp;
-    this.world.bossRaid = initBossRaidState(hp);
+    const boss = initBossRaidState(hp);
+    boss.x = this.world.w * 0.72;
+    boss.y = this.world.floorY;
+    boss.homeX = this.world.w * 0.72;
+    boss.targetX = this.world.w * 0.66;
+    boss.pose = 'idle';
+    boss.stepPhase = 0;
+    this.world.bossRaid = boss;
     this.world.beamClash = null;
     this.world.ultimateSeq = null;
     this.world.flurryClash = null;
     this.world.koBanner = null;
+    this.world.kiOrbs = [];
+    this.world.orbPickups = [];
+    this.world.floatTexts = [];
+    this.world.koSlowMoTimer = 0;
+    this.raidAutoAttackCd = 0.7;
+    this.raidNextActor = 'p1';
+    this.bossWalkTimer = 0.8;
+    this.bossStepDustCd = 0;
 
-    // Both fighters face right together as a raid vanguard
-    this.world.p1.x = this.world.w * 0.18;
+    // Both fighters face right together as a grounded raid vanguard
+    this.world.p1.x = this.world.w * 0.17;
     this.world.p1.y = this.world.floorY;
+    this.world.p1.vx = 0;
+    this.world.p1.vy = 0;
     this.world.p1.facing = 1;
     this.world.p1.state = 'idle';
+    this.world.p1.action = null;
+    this.world.p1.comboCount = 0;
+    this.world.p1.hp = Math.max(this.world.p1.hp, Math.round(this.world.p1.maxHp * 0.7));
 
-    this.world.p2.x = this.world.w * 0.32;
+    this.world.p2.x = this.world.w * 0.34;
     this.world.p2.y = this.world.floorY;
+    this.world.p2.vx = 0;
+    this.world.p2.vy = 0;
     this.world.p2.facing = 1;
     this.world.p2.state = 'idle';
+    this.world.p2.action = null;
+    this.world.p2.comboCount = 0;
+    this.world.p2.hp = Math.max(this.world.p2.hp, Math.round(this.world.p2.maxHp * 0.7));
 
     AudioFX.announce('boss_incoming');
     this.pushNotif('PERINGATAN! BOSS RAID VOIDRAX MUNCUL!', '#dc2626');
@@ -1715,20 +1787,29 @@ export class KiClashEngine {
     type: 'ki' | 'melee' | 'ultimate' = 'ki',
   ): void {
     const boss = this.world.bossRaid;
-    if (!boss || !boss.active || boss.hp <= 0) return;
+    if (!boss || !boss.active || boss.hp <= 0 || boss.defeatTimer > 0) return;
 
     boss.hp = Math.max(0, boss.hp - damage);
-    boss.hitFlash = 0.14;
+    boss.hitFlash = 0.22;
+    if (boss.attack?.phase !== 'strike') {
+      boss.pose = 'hurt';
+    }
     boss.phase = computeBossPhase(boss.hp, boss.maxHp);
 
     const res = recordBossRaidDamage(boss.raiders, sender, damage);
     boss.raiders = res.raiders;
     boss.topRaiders = res.topRaiders;
 
-    const hitX = boss.x + (Math.random() - 0.5) * 60;
-    const hitY = boss.y - 40 + (Math.random() - 0.5) * 50;
+    const hitX = boss.x + boss.lungeX + (Math.random() - 0.5) * 64;
+    const hitY = boss.y - 135 + (Math.random() - 0.5) * 56;
 
     const isHeavy = damage > 180;
+    // Natural physical hit recoil on Voidrax
+    boss.lungeX = Math.min(28, boss.lungeX + (isHeavy ? 14 : 6));
+    boss.squashX = isHeavy ? 0.91 : 0.96;
+    boss.squashY = isHeavy ? 1.09 : 1.04;
+    boss.tilt = Math.min(0.16, boss.tilt + (isHeavy ? 0.09 : 0.04));
+
     this.spawnSparks(hitX, hitY, isHeavy ? '#facc15' : '#c084fc', isHeavy ? 16 : 8, isHeavy ? 260 : 170, true);
     this.spawnShockRing(hitX, hitY, isHeavy ? '#ffffff' : '#a855f7', isHeavy ? 68 : 34, isHeavy ? 68 : 34, 3.5);
     this.addFloatText(hitX, hitY - 14, `${sender} -${damage}!`, isHeavy ? '#fde047' : '#e0e7ff', isHeavy ? 20 : 15);
@@ -1737,13 +1818,38 @@ export class KiClashEngine {
 
     AudioFX.hit(isHeavy);
 
-    // Vanguard fighter animation reaction
-    const actor = Math.random() < 0.5 ? this.world.p1 : this.world.p2;
-    actor.facing = 1;
-    actor.action = { type: type === 'ultimate' ? 'rush' : 'jab', phase: 'impact', timer: 0.08, step: 0, maxSteps: 1, hitDone: true };
+    // Vanguard fighter animation reaction (skip KO'd fighters)
+    const alive = [this.world.p1, this.world.p2].filter((f) => f.state !== 'ko');
+    if (alive.length > 0) {
+      const actor = alive[Math.floor(Math.random() * alive.length)];
+      actor.facing = 1;
+      const move =
+        type === 'ultimate'
+          ? 'rush'
+          : type === 'ki'
+            ? 'barrage'
+            : pickNextMeleeAction(140, actor.lastActionType);
+      actor.lastActionType = move;
+      actor.action = {
+        type: move,
+        phase: 'impact',
+        timer: 0.18,
+        step: 0,
+        maxSteps: 1,
+        hitDone: true,
+      };
+      actor.state = type === 'ultimate' ? 'ultimateFire' : 'idle';
+      actor.stateTimer = 0.24;
+      if (type !== 'ki') {
+        this.spawnAfterimage(actor, 0.45);
+        actor.vx = 180;
+      }
+    }
 
     if (boss.hp <= 0) {
       this.endBossRaid(true);
+    } else {
+      this.emitHud();
     }
   }
 
@@ -2148,13 +2254,17 @@ export class KiClashEngine {
         } else {
           const nextMove = pickNextMeleeAction(dist, f.lastActionType);
           const steps = nextMove === 'rush' ? 4 : 1;
-          f.action = { type: nextMove, phase: 'anticipation', timer: 0.05, step: 0, maxSteps: steps, hitDone: false };
+          const altStep =
+            nextMove === 'jab' || nextMove === 'risingKnee' ? this.strikeAlt[f.side]++ & 1 : 0;
+          f.action = { type: nextMove, phase: 'anticipation', timer: 0.05, step: altStep, maxSteps: steps, hitDone: false };
           f.lastActionType = nextMove;
         }
         f.aiCd = 0.42 + Math.random() * 0.26;
       } else if (dist < 195 && roll < 0.42) {
         const midMove = pickNextMeleeAction(dist, f.lastActionType);
-        f.action = { type: midMove, phase: 'anticipation', timer: 0.05, step: 0, maxSteps: 1, hitDone: false };
+        const altStep =
+          midMove === 'jab' || midMove === 'risingKnee' ? this.strikeAlt[f.side]++ & 1 : 0;
+        f.action = { type: midMove, phase: 'anticipation', timer: 0.05, step: altStep, maxSteps: 1, hitDone: false };
         f.lastActionType = midMove;
         f.aiCd = 0.48 + Math.random() * 0.24;
       } else if (roll < 0.2 && (f.powerTimer > 0 || Math.random() < 0.45)) {
@@ -2213,8 +2323,14 @@ export class KiClashEngine {
     const anySuper = isFighterEnraged(this.world.p1) || isFighterEnraged(this.world.p2);
     const highCombo = this.world.p1.comboCount >= 3 || this.world.p2.comboCount >= 3;
     const isRaid = Boolean(this.world.bossRaid && this.world.bossRaid.active);
-    const bgmLevel =
-      isRaid || this.world.beamClash || this.world.ultimateSeq || this.world.flurryClash
+    AudioFX.setBgmMode(isRaid ? 'boss' : 'duel');
+    const bgmLevel = isRaid
+      ? this.world.bossRaid!.phase === 3
+        ? 2
+        : this.world.bossRaid!.phase === 2
+          ? 1
+          : 0
+      : this.world.beamClash || this.world.ultimateSeq || this.world.flurryClash
         ? 2
         : anySuper || highCombo
           ? 1
@@ -2416,46 +2532,365 @@ export class KiClashEngine {
       }
     } else if (this.world.bossRaid && this.world.bossRaid.active) {
       const boss = this.world.bossRaid;
+      boss.y = floorY;
+      boss.homeX = w * 0.72;
       if (boss.cutinTimer > 0) {
         boss.cutinTimer = Math.max(0, boss.cutinTimer - rawDt);
       }
       if (boss.hitFlash > 0) {
         boss.hitFlash = Math.max(0, boss.hitFlash - dt);
       }
+
+      // Compute smooth target kinematics and expressive anime poses for Voidrax
+      let targetLungeX = 0;
+      let targetLungeY = 0;
+      let targetTilt = 0;
+      let targetSqX = 1;
+      let targetSqY = 1;
+      let nextPose: BossPoseKey = 'idle';
+
+      if (boss.attack && boss.attack.active) {
+        const atk = boss.attack;
+        if (atk.phase === 'telegraph') {
+          if (atk.type === 'stomp') {
+            nextPose = 'jump';
+            targetLungeY = -68;
+            targetTilt = -0.06;
+            targetSqX = 0.92;
+            targetSqY = 1.09;
+          } else if (atk.type === 'meteor') {
+            nextPose = 'jump';
+            targetLungeX = 10;
+            targetLungeY = -42;
+            targetTilt = 0.06;
+            targetSqX = 1.04;
+            targetSqY = 0.97;
+          } else if (atk.type === 'laser') {
+            nextPose = 'walk';
+            targetLungeX = 14;
+            targetLungeY = -12;
+            targetTilt = 0.06;
+            targetSqX = 1.04;
+            targetSqY = 0.96;
+          } else {
+            // Pull back menacingly before punch/kick/slash
+            nextPose = 'walk';
+            targetLungeX = 26;
+            targetTilt = 0.12;
+            targetSqX = 0.94;
+            targetSqY = 1.05;
+          }
+        } else if (atk.phase === 'strike') {
+          if (atk.type === 'punch') {
+            nextPose = 'punch_r';
+            targetLungeX = -88;
+            targetTilt = -0.14;
+            targetSqX = 1.1;
+            targetSqY = 0.94;
+          } else if (atk.type === 'kick') {
+            nextPose = 'kick_r';
+            targetLungeX = -98;
+            targetLungeY = -18;
+            targetTilt = 0.08;
+            targetSqX = 1.08;
+            targetSqY = 0.96;
+          } else if (atk.type === 'slash') {
+            nextPose = 'punch_l';
+            targetLungeX = -72;
+            targetTilt = -0.12;
+            targetSqX = 1.12;
+            targetSqY = 0.92;
+          } else if (atk.type === 'stomp') {
+            nextPose = 'kick_l';
+            targetLungeX = -32;
+            targetLungeY = 4;
+            targetSqX = 1.16;
+            targetSqY = 0.86;
+          } else if (atk.type === 'laser') {
+            nextPose = 'laser';
+            targetLungeX = 12;
+            targetLungeY = -10;
+            targetTilt = -0.05;
+            targetSqX = 0.98;
+            targetSqY = 1.03;
+          } else {
+            nextPose = 'jump';
+            targetLungeY = -36;
+            targetTilt = -0.05;
+          }
+        } else {
+          nextPose = atk.type === 'stomp' || atk.type === 'meteor' ? 'walk' : 'idle';
+        }
+      } else if (boss.victoryTimer <= 0 && boss.defeatTimer <= 0) {
+        // Menacing patrol walk AI between w * 0.56 and w * 0.78 when between attacks
+        this.bossWalkTimer -= dt;
+        const dx = boss.targetX - boss.x;
+        if (this.bossWalkTimer <= 0 || Math.abs(dx) < 8) {
+          this.bossWalkTimer = 1.4 + Math.random() * 0.9;
+          boss.targetX = w * (0.56 + Math.random() * 0.22);
+        }
+        const walkDx = boss.targetX - boss.x;
+        if (Math.abs(walkDx) > 10) {
+          const walkSpeed = boss.phase === 3 ? 92 : 72;
+          boss.x += Math.sign(walkDx) * Math.min(Math.abs(walkDx), walkSpeed * dt);
+          boss.stepPhase += dt * (boss.phase === 3 ? 9.0 : 7.6);
+          nextPose = 'walk';
+          this.bossStepDustCd -= dt;
+          if (this.bossStepDustCd <= 0) {
+            this.bossStepDustCd = 0.42;
+            this.spawnDust(boss.x, floorY, walkDx > 0 ? -1 : 1, 2);
+          }
+        } else {
+          nextPose = 'idle';
+        }
+      }
+
+      boss.x = Math.max(w * 0.54, Math.min(w * 0.80, boss.x));
+      if (boss.hitFlash > 0.02 && boss.attack?.phase !== 'strike') {
+        boss.pose = 'hurt';
+      } else {
+        boss.pose = nextPose;
+      }
+
+      const kinLerp = Math.min(1, dt * 11);
+      boss.lungeX += (targetLungeX - boss.lungeX) * kinLerp;
+      boss.lungeY += (targetLungeY - boss.lungeY) * kinLerp;
+      boss.tilt += (targetTilt - boss.tilt) * kinLerp;
+      boss.squashX += (targetSqX - boss.squashX) * kinLerp;
+      boss.squashY += (targetSqY - boss.squashY) * kinLerp;
+
       if (boss.victoryTimer > 0) {
         boss.victoryTimer -= rawDt;
         if (boss.victoryTimer <= 0) {
           this.world.bossRaid = null;
           this.nextMatch();
         }
+      } else if (boss.defeatTimer > 0) {
+        boss.defeatTimer -= rawDt;
+        if (boss.defeatTimer <= 0) {
+          this.world.bossRaid = null;
+          this.nextMatch();
+        }
       } else {
-        boss.timer -= dt;
-        boss.attackCd -= dt;
-        if (boss.attackCd <= 0 && boss.hp > 0) {
-          boss.attackCd = boss.phase === 3 ? 2.2 : boss.phase === 2 ? 3.0 : 3.8;
-          const atkType = boss.phase === 3 && Math.random() < 0.5 ? 'meteor' : 'stomp';
-          boss.attack = { type: atkType, timer: 1.0, active: true };
-          if (atkType === 'stomp') {
-            AudioFX.bossStomp();
-            this.addTrauma(0.48);
-            this.world.floorDamage = advanceFloorDamage(this.world.floorDamage, 6);
+        const prevSec = Math.ceil(boss.timer);
+        boss.timer = Math.max(0, boss.timer - dt);
+        if (Math.ceil(boss.timer) !== prevSec) {
+          this.emitHud();
+        }
+
+        // Vanguard fighters coordinate varied attacks against Voidrax (skip KO'd fighters!)
+        const aliveVanguard = [p1, p2].filter((f) => f.state !== 'ko');
+        this.raidAutoAttackCd -= dt;
+        if (this.raidAutoAttackCd <= 0 && boss.hp > 0 && aliveVanguard.length > 0) {
+          this.raidAutoAttackCd = 0.78 + Math.random() * 0.42;
+          const preferred = this.raidNextActor === 'p1' ? p1 : p2;
+          const actor = preferred.state !== 'ko' ? preferred : aliveVanguard[0];
+          this.raidNextActor = actor.side === 'p1' ? 'p2' : 'p1';
+          actor.facing = 1;
+          actor.state = 'idle';
+          if (Math.random() < 0.42) {
+            AudioFX.kiBlast();
+            actor.action = { type: 'beam', phase: 'impact', timer: 0.18, step: 0, maxSteps: 1, hitDone: true };
+            this.spawnKiOrb(
+              actor,
+              actor.x + 30,
+              actor.y - 68,
+              460,
+              -125 + Math.random() * 35,
+              48 + Math.floor(Math.random() * 30),
+              Math.random() < 0.25,
+            );
           } else {
-            AudioFX.impactBoom();
-            this.addTrauma(0.52);
+            const nextMove = pickNextMeleeAction(130, actor.lastActionType);
+            actor.lastActionType = nextMove;
+            const isAerial = nextMove === 'dropkick' || nextMove === 'axeKick' || nextMove === 'uppercut';
+            const altStep =
+              nextMove === 'jab' || nextMove === 'risingKnee' ? this.strikeAlt[actor.side]++ & 1 : 0;
+            actor.vx = nextMove === 'rush' ? 320 : 250;
+            if (isAerial) {
+              actor.vy = -215;
+              actor.isAirborne = true;
+            }
+            this.spawnDust(actor.x, floorY, -1, 3);
+            actor.action = { type: nextMove, phase: 'impact', timer: 0.24, step: altStep, maxSteps: 1, hitDone: true };
+            this.spawnAfterimage(actor, 0.45);
+            this.spawnSmear(
+              boss.x - 52,
+              boss.y - (isAerial ? 124 : 92),
+              1,
+              actor.style.spark,
+              0.14,
+              70,
+              Math.PI * (0.7 + Math.random() * 0.5),
+            );
+            this.attackBossRaid(actor.name, 55 + Math.floor(Math.random() * 45), 'melee');
           }
         }
-        if (boss.attack && boss.attack.active) {
-          boss.attack.timer -= dt;
-          if (boss.attack.timer <= 0) {
-            boss.attack.active = false;
+
+        // Boss 3-phase attack state machine (telegraph -> strike -> recovery)
+        if (!boss.attack || !boss.attack.active) {
+          boss.attackCd -= dt;
+          if (boss.attackCd <= 0 && boss.hp > 0 && aliveVanguard.length > 0) {
+            const nextType = pickNextBossAttack(boss.phase, boss.lastAttackType);
+            const meta = BOSS_ATTACK_META[nextType];
+            boss.lastAttackType = nextType;
+            boss.attack = {
+              type: nextType,
+              phase: 'telegraph',
+              timer: meta.telegraph,
+              maxTimer: meta.telegraph,
+              active: true,
+              hitDone: false,
+              targetSide: meta.target,
+            };
+            this.emitHud();
+          }
+        } else {
+          const atk = boss.attack;
+          const meta = BOSS_ATTACK_META[atk.type];
+          atk.timer -= dt;
+
+          if (atk.phase === 'telegraph' && atk.timer <= 0) {
+            atk.phase = 'strike';
+            atk.timer = meta.strike;
+            atk.maxTimer = meta.strike;
+
+            // Play distinct Boss skill SFX
+            if (atk.type === 'stomp') {
+              AudioFX.bossStomp();
+              this.spawnDust(boss.x, floorY, -1, 6);
+              this.world.floorDamage = advanceFloorDamage(this.world.floorDamage, 7);
+              this.addTrauma(0.5);
+            } else if (atk.type === 'punch' || atk.type === 'kick') {
+              AudioFX.bossPunch();
+              this.addTrauma(0.45);
+            } else if (atk.type === 'slash') {
+              AudioFX.bossSlash();
+              this.addTrauma(0.48);
+            } else if (atk.type === 'laser') {
+              AudioFX.bossLaser();
+              this.addTrauma(0.75);
+              this.world.floorDamage = advanceFloorDamage(this.world.floorDamage, 9);
+            } else {
+              AudioFX.impactBoom();
+              this.addTrauma(0.56);
+              this.world.floorDamage = advanceFloorDamage(this.world.floorDamage, 8);
+            }
+
+            // Deal real damage to targeted alive vanguard fighter(s)
+            if (!atk.hitDone) {
+              atk.hitDone = true;
+              const candidates: Fighter[] =
+                atk.targetSide === 'both'
+                  ? [p1, p2]
+                  : [atk.targetSide === 'p1' ? p1 : p2];
+              const livingTargets = candidates.filter((f) => f.state !== 'ko');
+              const finalTargets =
+                livingTargets.length > 0 ? livingTargets : aliveVanguard.slice(0, 1);
+
+              for (const target of finalTargets) {
+                const dmgScale = boss.phase === 3 ? 1.18 : boss.phase === 2 ? 1.06 : 1;
+                const dmg = Math.round(meta.damage * dmgScale * (0.9 + Math.random() * 0.2));
+                target.hp = Math.max(0, target.hp - dmg);
+                target.hitFlash = 0.2;
+                target.vx = meta.knockVx;
+                target.vy = meta.knockVy;
+                this.spawnSparks(target.x, target.y - 58, '#f43f5e', 14, 230, true);
+                this.addFloatText(target.x, target.y - 106, `-${dmg}`, '#fb7185', 18);
+
+                if (target.hp <= 0) {
+                  target.state = 'ko';
+                  target.action = null;
+                  target.stateTimer = 0;
+                  this.world.koSlowMoTimer = 0.55;
+                  this.world.koZoomFocusX = target.x;
+                  this.world.koZoomFocusY = target.y - 40;
+                  AudioFX.koSlowMoBoom();
+                  this.pushNotif(`${target.name} KO! Ketik heal untuk bangkit!`, '#dc2626');
+                } else {
+                  target.state = 'hurt';
+                  target.stateTimer = 0.34;
+                }
+              }
+
+              // Check Team Wipe Defeat
+              if (p1.state === 'ko' && p2.state === 'ko') {
+                boss.defeatTimer = 3.5;
+                boss.attack = null;
+                AudioFX.announce('raid_failed');
+                this.pushNotif('RAID GAGAL! VOIDRAX MENANG!', '#ef4444');
+              }
+              this.emitHud();
+            }
+          } else if (atk.phase === 'strike' && atk.timer <= 0) {
+            atk.phase = 'recovery';
+            atk.timer = meta.recovery;
+            atk.maxTimer = meta.recovery;
+          } else if (atk.phase === 'recovery' && atk.timer <= 0) {
+            atk.active = false;
+            boss.attack = null;
+            boss.attackCd = boss.phase === 3 ? 1.5 : boss.phase === 2 ? 2.0 : 2.5;
+            this.emitHud();
           }
         }
-        if (boss.timer <= 0) {
-          this.endBossRaid(false);
+
+        if (boss.timer <= 0 && boss.defeatTimer <= 0 && boss.victoryTimer <= 0) {
+          boss.defeatTimer = 3.5;
+          boss.attack = null;
+          AudioFX.announce('raid_failed');
+          this.pushNotif('WAKTU HABIS! VOIDRAX MENANG!', '#ef4444');
+          this.emitHud();
         }
       }
-      this.updateFighter(p1, p2, dt);
-      this.updateFighter(p2, p1, dt);
+
+      // Vanguard idle physics & posture facing Voidrax (NO PvP; respect KO state!)
+      const vanguardSpots: Array<[Fighter, number]> = [
+        [p1, w * 0.17],
+        [p2, w * 0.34],
+      ];
+      for (const [f, homeX] of vanguardSpots) {
+        if (f.state !== 'ko') {
+          f.bounce += dt * (isFighterEnraged(f) ? 9.5 : 5.2);
+          f.auraPhase += dt * 2.5;
+        }
+        f.displayHp += (f.hp - f.displayHp) * Math.min(1, dt * 4);
+        if (f.hitFlash > 0) f.hitFlash = Math.max(0, f.hitFlash - dt);
+        if (f.transformFlash > 0) f.transformFlash = Math.max(0, f.transformFlash - dt);
+        if (f.powerTimer > 0) f.powerTimer = Math.max(0, f.powerTimer - dt);
+        if (f.state !== 'ko' && f.stateTimer > 0) {
+          f.stateTimer -= dt;
+          if (f.stateTimer <= 0) f.state = 'idle';
+        }
+        if (f.action) {
+          f.action.timer -= dt;
+          if (f.action.timer <= 0) f.action = null;
+        }
+        f.x += f.vx * dt;
+        f.y += f.vy * dt;
+        f.vx *= Math.pow(0.05, dt);
+        if (f.state !== 'ko') {
+          f.x += (homeX - f.x) * Math.min(1, dt * 3.8);
+        }
+        if (f.y < floorY) {
+          f.vy += 880 * dt;
+          f.isAirborne = true;
+        } else {
+          if (f.isAirborne && f.vy > 140) {
+            f.squashX = 1.16;
+            f.squashY = 0.86;
+            this.spawnDust(f.x, floorY, -1, 3);
+          }
+          f.y = floorY;
+          f.vy = 0;
+          f.isAirborne = false;
+        }
+        f.x = Math.max(42, Math.min(w * 0.48, f.x));
+        f.facing = 1;
+        f.squashX += (1 - f.squashX) * Math.min(1, dt * 12);
+        f.squashY += (1 - f.squashY) * Math.min(1, dt * 12);
+        f.torsoTilt += (0.12 - f.torsoTilt) * Math.min(1, dt * 14);
+        this.updateRibbons(f, dt);
+      }
     } else {
       this.updateFighter(p1, p2, dt);
       this.updateFighter(p2, p1, dt);
@@ -2469,9 +2904,9 @@ export class KiClashEngine {
       cam.targetY = this.world.koZoomFocusY;
       cam.targetZoom = 1.34;
     } else if (this.world.bossRaid && this.world.bossRaid.active) {
-      cam.targetX = w * 0.44;
-      cam.targetY = h * 0.52;
-      cam.targetZoom = 1.06;
+      cam.targetX = w * 0.5;
+      cam.targetY = h * 0.5;
+      cam.targetZoom = 1.0;
     } else if (this.world.beamClash || this.world.ultimateSeq) {
       cam.targetX = w * 0.5;
       cam.targetY = h * 0.5 + 14;
@@ -2499,7 +2934,14 @@ export class KiClashEngine {
 
       const owner = o.ownerSide === 'p1' ? p1 : p2;
       const opp = o.ownerSide === 'p1' ? p2 : p1;
-      if (!o.deflected && opp.state !== 'ko' && Math.abs(o.x - opp.x) < 28 && Math.abs(o.y - (opp.y - 56)) < 46) {
+      if (this.world.bossRaid && this.world.bossRaid.active && this.world.bossRaid.hp > 0) {
+        const boss = this.world.bossRaid;
+        if (Math.abs(o.x - boss.x) < 76 && o.y > boss.y - 245 && o.y < boss.y + 12) {
+          this.attackBossRaid(owner.name, o.dmg, 'ki');
+          this.world.kiOrbs.splice(i, 1);
+          continue;
+        }
+      } else if (!o.deflected && opp.state !== 'ko' && Math.abs(o.x - opp.x) < 28 && Math.abs(o.y - (opp.y - 56)) < 46) {
         if (!o.crit && opp.state !== 'hurt' && Math.random() < 0.38) {
           o.deflected = true;
           o.vx = -o.vx * 0.65;
@@ -2515,7 +2957,8 @@ export class KiClashEngine {
           this.applyHit(opp, o.dmg, owner, o.crit, o.x, o.y);
           this.world.kiOrbs.splice(i, 1);
         }
-      } else if (o.x < -80 || o.x > w + 80 || o.y < -80 || o.y > h + 80) {
+      }
+      if (o.x < -80 || o.x > w + 80 || o.y < -80 || o.y > h + 80) {
         this.world.kiOrbs.splice(i, 1);
       }
     }

@@ -1,6 +1,17 @@
-import { ArenaThemeKey, Fighter, FighterStyleKey } from './types';
+import { ArenaThemeKey, BossPoseKey, Fighter, FighterStyleKey } from './types';
 
-export type SpritePoseKey = 'idle' | 'attack' | 'uppercut' | 'kick' | 'beam' | 'hurt';
+export type SpritePoseKey =
+  | 'idle'
+  | 'walk'
+  | 'jump'
+  | 'attack'
+  | 'punch_l'
+  | 'uppercut'
+  | 'kick'
+  | 'kick_l'
+  | 'beam'
+  | 'hurt';
+
 export type VfxSpriteKey =
   | 'aura_solar'
   | 'aura_azure'
@@ -21,6 +32,7 @@ const STYLE_KEYS: FighterStyleKey[] = [
   'amber',
 ];
 const BASE_POSE_KEYS: SpritePoseKey[] = ['idle', 'attack', 'kick', 'beam', 'hurt'];
+const EXTRA_BASE_ONLY_POSES: SpritePoseKey[] = ['walk', 'jump', 'punch_l', 'kick_l'];
 const STYLES_WITH_UPPERCUT = new Set<FighterStyleKey>(['emerald', 'crimson', 'amber']);
 const VFX_KEYS: VfxSpriteKey[] = [
   'aura_solar',
@@ -93,6 +105,13 @@ for (const style of STYLE_KEYS) {
     superImg.src = `/src/assets/sprites/${style}_super_${pose}.webp`;
     superFighterSprites[style][pose] = superImg;
   }
+
+  for (const pose of EXTRA_BASE_ONLY_POSES) {
+    const extraImg = new Image();
+    extraImg.decoding = 'async';
+    extraImg.src = `/src/assets/sprites/${style}_${pose}.webp`;
+    fighterSprites[style][pose] = extraImg;
+  }
 }
 
 const vfxSprites: Record<VfxSpriteKey, HTMLImageElement> = {} as Record<
@@ -114,16 +133,43 @@ export function getArenaBgSprite(theme: ArenaThemeKey = 'canyon'): HTMLImageElem
   return img && img.complete && img.naturalWidth > 0 ? img : null;
 }
 
-const bossTitanImg = new Image();
-bossTitanImg.decoding = 'async';
-bossTitanImg.src = '/src/assets/sprites/boss_titan.webp';
+const BOSS_POSE_SOURCES: Record<BossPoseKey, string> = {
+  idle: '/src/assets/sprites/boss_titan.webp',
+  walk: '/src/assets/sprites/boss_walk.webp',
+  punch_r: '/src/assets/sprites/boss_punch_r.webp',
+  punch_l: '/src/assets/sprites/boss_punch_l.webp',
+  kick_r: '/src/assets/sprites/boss_kick_r.webp',
+  kick_l: '/src/assets/sprites/boss_kick_l.webp',
+  jump: '/src/assets/sprites/boss_jump.webp',
+  laser: '/src/assets/sprites/boss_laser.webp',
+  hurt: '/src/assets/sprites/boss_hurt.webp',
+};
+
+const bossPoseImages: Record<BossPoseKey, HTMLImageElement> = {} as Record<
+  BossPoseKey,
+  HTMLImageElement
+>;
+
+for (const pose of Object.keys(BOSS_POSE_SOURCES) as BossPoseKey[]) {
+  const img = new Image();
+  img.decoding = 'async';
+  img.src = BOSS_POSE_SOURCES[pose];
+  bossPoseImages[pose] = img;
+}
 
 const bossCutinImg = new Image();
 bossCutinImg.decoding = 'async';
 bossCutinImg.src = '/src/assets/sprites/cutin_boss.webp';
 
 export function getBossSprite(): HTMLImageElement | null {
-  return bossTitanImg.complete && bossTitanImg.naturalWidth > 0 ? bossTitanImg : null;
+  return getBossPoseSprite('idle');
+}
+
+export function getBossPoseSprite(pose: BossPoseKey): HTMLImageElement | null {
+  const target = bossPoseImages[pose];
+  if (target && target.complete && target.naturalWidth > 0) return target;
+  const fallback = bossPoseImages.idle;
+  return fallback && fallback.complete && fallback.naturalWidth > 0 ? fallback : null;
 }
 
 export function getBossCutinSprite(): HTMLImageElement | null {
@@ -140,7 +186,7 @@ export function getFighterSprite(
   superMode = false,
 ): HTMLImageElement | null {
   const resolvedPose: SpritePoseKey =
-    pose === 'uppercut' && !STYLES_WITH_UPPERCUT.has(styleKey) ? 'attack' : pose;
+    pose === 'uppercut' && !STYLES_WITH_UPPERCUT.has(styleKey) ? 'punch_l' : pose;
 
   if (superMode) {
     const superImg = superFighterSprites[styleKey]?.[resolvedPose];
@@ -149,7 +195,16 @@ export function getFighterSprite(
     }
   }
   const img = fighterSprites[styleKey]?.[resolvedPose];
-  return img && img.complete && img.naturalWidth > 0 ? img : null;
+  if (img && img.complete && img.naturalWidth > 0) {
+    return img;
+  }
+  const fallback =
+    resolvedPose === 'punch_l'
+      ? fighterSprites[styleKey]?.attack
+      : resolvedPose === 'kick_l'
+        ? fighterSprites[styleKey]?.kick
+        : fighterSprites[styleKey]?.idle;
+  return fallback && fallback.complete && fallback.naturalWidth > 0 ? fallback : null;
 }
 
 export function getVfxSprite(key: VfxSpriteKey): HTMLImageElement | null {
@@ -168,7 +223,7 @@ export function getTintedSprite(
   superMode = false,
 ): HTMLCanvasElement | null {
   const resolvedPose: SpritePoseKey =
-    pose === 'uppercut' && !STYLES_WITH_UPPERCUT.has(styleKey) ? 'attack' : pose;
+    pose === 'uppercut' && !STYLES_WITH_UPPERCUT.has(styleKey) ? 'punch_l' : pose;
   const key = `${styleKey}_${superMode ? 'super' : 'base'}_${resolvedPose}_${color}`;
   const cached = tintedCache.get(key);
   if (cached) return cached;
@@ -206,31 +261,38 @@ export function resolveSpritePose(f: Fighter): SpritePoseKey {
   }
   if (f.action) {
     const t = f.action.type;
-    if (
-      t === 'roundhouse' ||
-      t === 'axeKick' ||
-      t === 'risingKnee' ||
-      t === 'dropkick' ||
-      t === 'sweepKick'
-    ) {
-      return 'kick';
-    }
-    if (t === 'uppercut') {
-      return 'uppercut';
-    }
+    if (t === 'roundhouse') return 'kick';
+    if (t === 'axeKick' || t === 'dropkick' || t === 'sweepKick') return 'kick_l';
+    if (t === 'risingKnee') return f.action.step % 2 === 0 ? 'kick_l' : 'kick';
+    if (t === 'uppercut') return 'uppercut';
+    if (t === 'jab') return f.action.step % 2 === 0 ? 'punch_l' : 'attack';
+    if (t === 'cross') return 'attack';
     if (t === 'meteorHook') {
       return f.action.phase === 'anticipation' || f.action.phase === 'windup'
-        ? 'uppercut'
+        ? 'punch_l'
         : 'attack';
     }
     if (t === 'rush') {
       const stepMod = f.action.step % 4;
-      if (stepMod === 1) return 'uppercut';
+      if (stepMod === 0) return 'punch_l';
+      if (stepMod === 1) return 'attack';
       if (stepMod === 2) return 'kick';
-      return 'attack';
+      return 'kick_l';
+    }
+    if (t === 'flurry') {
+      const phaseIdx = Math.floor(f.action.timer * 24) % 4;
+      if (phaseIdx === 0) return 'punch_l';
+      if (phaseIdx === 1) return 'attack';
+      if (phaseIdx === 2) return 'kick';
+      return 'kick_l';
     }
     return 'attack';
   }
-  if (f.state === 'dash' || f.state === 'flurry') return 'attack';
+  if (f.state === 'flurry') {
+    const cycle = Math.floor(f.bounce * 3) % 4;
+    return cycle === 0 ? 'punch_l' : cycle === 1 ? 'attack' : cycle === 2 ? 'kick' : 'kick_l';
+  }
+  if (f.isAirborne) return 'jump';
+  if (f.state === 'dash' || Math.abs(f.vx) > 24) return 'walk';
   return 'idle';
 }

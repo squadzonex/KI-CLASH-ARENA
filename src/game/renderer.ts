@@ -4,7 +4,7 @@ import {
   VfxSpriteKey,
   getArenaBgSprite,
   getBossCutinSprite,
-  getBossSprite,
+  getBossPoseSprite,
   getFighterSprite,
   getTintedSprite,
   getVfxSprite,
@@ -438,9 +438,9 @@ function computeCombatTransform(f: Fighter): CombatTransform {
         t.offsetX = -5;
         t.rot = -0.12;
       } else if (isStrike) {
-        t.offsetX = 11;
-        t.rot = 0.16;
-        t.scaleX = 1.1;
+        t.offsetX = act.step % 2 === 0 ? 12 : 10;
+        t.rot = act.step % 2 === 0 ? 0.14 : 0.2;
+        t.scaleX = act.step % 2 === 0 ? 1.12 : 1.09;
         t.scaleY = 0.96;
       }
       break;
@@ -586,11 +586,17 @@ function drawFighter(ctx: CanvasRenderingContext2D, world: ArenaWorld, f: Fighte
 
   const breathY = f.state === 'idle' || f.state === 'hover' ? Math.sin(f.bounce) * 0.024 : 0;
   const breathX = f.state === 'idle' || f.state === 'hover' ? -Math.sin(f.bounce) * 0.015 : 0;
-  const bob = f.state === 'hover' ? Math.sin(f.bounce) * 5 : 0;
+  const isWalking = pose === 'walk';
+  const isJumping = pose === 'jump';
+  const stridePhase = world.time * 13.5 + (f.side === 'p1' ? 0 : 1.7);
+  const walkBob = isWalking ? -Math.abs(Math.sin(stridePhase)) * 4.5 : 0;
+  const walkTilt = isWalking ? Math.sin(stridePhase) * 0.055 + 0.08 : 0;
+  const jumpTilt = isJumping ? Math.max(-0.18, Math.min(0.2, f.vy * 0.00045)) : 0;
+  const bob = (f.state === 'hover' ? Math.sin(f.bounce) * 5 : 0) + walkBob;
 
   // Dynamic directional lean & per-move punch/kick choreography transform
   const combat = f.state === 'ko' ? { offsetX: 0, offsetY: -24, rot: -1.25, scaleX: 1, scaleY: 1 } : computeCombatTransform(f);
-  const baseRot = f.state === 'ko' ? 0 : Math.max(-0.22, Math.min(0.22, f.torsoTilt * 0.3 + f.vx * 0.0004));
+  const baseRot = f.state === 'ko' ? 0 : Math.max(-0.24, Math.min(0.24, f.torsoTilt * 0.28 + f.vx * 0.00038 + walkTilt + jumpTilt));
   const rot = baseRot + combat.rot;
 
   ctx.save();
@@ -664,7 +670,7 @@ function drawNameplate(
 ): void {
   const pw = 96;
   const x = Math.max(8, Math.min(stageW - pw - 8, f.x - pw * 0.5));
-  const y = f.y - 208;
+  const y = Math.max(122, f.y - 208);
   const hpPct = Math.max(0, f.hp / f.maxHp);
   const trailPct = Math.max(hpPct, Math.min(1, f.displayHp / f.maxHp));
 
@@ -1251,8 +1257,10 @@ export function renderArena(ctx: CanvasRenderingContext2D, world: ArenaWorld): v
   }
 
   const hideWinBadge = Boolean(world.beamClash || world.ultimateSeq);
-  drawNameplate(ctx, world.p1, world.time, world.w, hideWinBadge);
-  drawNameplate(ctx, world.p2, world.time, world.w, hideWinBadge);
+  if (!world.bossRaid?.active) {
+    drawNameplate(ctx, world.p1, world.time, world.w, hideWinBadge);
+    drawNameplate(ctx, world.p2, world.time, world.w, hideWinBadge);
+  }
 
   for (const ft of world.floatTexts) {
     const p = Math.max(0, ft.life / ft.maxLife);
@@ -1335,89 +1343,282 @@ function drawBossRaid(ctx: CanvasRenderingContext2D, world: ArenaWorld): void {
   if (!boss || !boss.active) return;
 
   const { time, floorY } = world;
-  const bob = Math.sin(time * 3.2) * 5;
-  const bx = boss.x;
-  const by = boss.y + bob;
-  const bossW = 230;
-  const bossH = 230;
+  const sprite = getBossPoseSprite(boss.pose);
+  const aspect =
+    sprite && sprite.naturalWidth > 0 && sprite.naturalHeight > 0
+      ? sprite.naturalWidth / sprite.naturalHeight
+      : 1;
+  const bossH = Math.min(305, world.h * 0.43);
+  const bossW = bossH * aspect;
+  const isWalking = boss.pose === 'walk';
+  const stompBob = isWalking ? -Math.abs(Math.sin(boss.stepPhase)) * 7.5 : 0;
+  const walkTilt = isWalking ? Math.sin(boss.stepPhase) * 0.032 : 0;
+  const idleBob = boss.pose === 'idle' ? Math.sin(time * (boss.phase === 3 ? 4.4 : 3.0)) * (boss.phase === 3 ? 5.5 : 4.0) : 0;
+  const bx = boss.x + boss.lungeX;
+  const by = floorY + idleBob + stompBob + boss.lungeY;
+  const chestY = by - bossH * 0.52;
 
   ctx.save();
 
-  // Dark pulsing vortex aura behind boss
-  const auraR = 145 + Math.sin(time * 5) * 14;
-  const auraGrad = ctx.createRadialGradient(bx, by, 30, bx, by, auraR);
-  auraGrad.addColorStop(0, 'rgba(168, 85, 247, 0.45)');
-  auraGrad.addColorStop(0.5, 'rgba(185, 28, 28, 0.35)');
+  // Dark pulsing vortex aura centered on Voidrax's torso
+  const auraR = Math.max(
+    40,
+    bossH * (boss.phase === 3 ? 0.65 : 0.58) + Math.sin(time * 5.2) * 14,
+  );
+  const auraGrad = ctx.createRadialGradient(bx, chestY, 24, bx, chestY, auraR);
+  auraGrad.addColorStop(
+    0,
+    boss.phase === 3 ? 'rgba(245, 158, 11, 0.46)' : 'rgba(168, 85, 247, 0.48)',
+  );
+  auraGrad.addColorStop(0.5, 'rgba(185, 28, 28, 0.36)');
   auraGrad.addColorStop(1, 'rgba(0, 0, 0, 0)');
   ctx.save();
   ctx.globalCompositeOperation = 'lighter';
   ctx.fillStyle = auraGrad;
   ctx.beginPath();
-  ctx.arc(bx, by, auraR, 0, Math.PI * 2);
+  ctx.arc(bx, chestY, auraR, 0, Math.PI * 2);
   ctx.fill();
 
-  // Purple/Crimson crackling lightning arcs from boss
-  for (let i = 0; i < 4; i++) {
-    const ang = (i * Math.PI) / 2 + Math.sin(time * 7 + i) * 0.4;
-    const len = 70 + Math.sin(time * 12 + i) * 25;
-    ctx.strokeStyle = i % 2 === 0 ? '#c084fc' : '#ef4444';
+  // Purple/Crimson crackling lightning arcs from boss chest
+  const arcCount = boss.phase === 3 ? 6 : 4;
+  for (let i = 0; i < arcCount; i++) {
+    const ang = (i * Math.PI * 2) / arcCount + Math.sin(time * 7 + i) * 0.45;
+    const len = 62 + Math.sin(time * 12 + i) * 26;
+    ctx.strokeStyle = i % 2 === 0 ? '#c084fc' : boss.phase === 3 ? '#f59e0b' : '#ef4444';
     ctx.lineWidth = 2.4;
     ctx.beginPath();
-    ctx.moveTo(bx, by - 30);
-    const midX = bx + Math.cos(ang) * len * 0.5;
-    const midY = by - 30 + Math.sin(ang) * len * 0.5;
+    ctx.moveTo(bx, chestY);
+    const midX = bx + Math.cos(ang) * len * 0.52 + Math.sin(time * 22 + i) * 8;
+    const midY = chestY + Math.sin(ang) * len * 0.52;
     ctx.lineTo(midX, midY);
-    ctx.lineTo(bx + Math.cos(ang) * len, by - 30 + Math.sin(ang) * len);
+    ctx.lineTo(bx + Math.cos(ang) * len, chestY + Math.sin(ang) * len);
     ctx.stroke();
   }
   ctx.restore();
 
-  // Boss Titan Sprite
-  const sprite = getBossSprite();
-  if (sprite) {
+  // Floor danger telegraph zones before Boss attacks land
+  if (boss.attack && boss.attack.active && boss.attack.phase === 'telegraph') {
+    const prog = Math.max(0, Math.min(1, 1 - boss.attack.timer / Math.max(0.01, boss.attack.maxTimer)));
     ctx.save();
-    if (boss.hitFlash > 0) {
-      ctx.filter = 'brightness(2.2) contrast(1.4)';
+    ctx.globalCompositeOperation = 'lighter';
+    if (boss.attack.type === 'meteor') {
+      for (let i = 0; i < 3; i++) {
+        const mx = Math.max(36, Math.min(world.w - 36, world.w * (0.14 + i * 0.14)));
+        ctx.strokeStyle = `rgba(192, 132, 252, ${0.45 + prog * 0.5})`;
+        ctx.lineWidth = 3;
+        ctx.beginPath();
+        ctx.ellipse(mx, floorY, Math.max(8, 28 - prog * 6), 8, 0, 0, Math.PI * 2);
+        ctx.stroke();
+      }
+    } else if (boss.attack.type === 'stomp') {
+      ctx.strokeStyle = `rgba(239, 68, 68, ${0.4 + prog * 0.55})`;
+      ctx.lineWidth = 3.5;
+      ctx.beginPath();
+      ctx.ellipse(bx, floorY, Math.max(12, 40 + prog * 70), Math.max(4, 12 + prog * 14), 0, 0, Math.PI * 2);
+      ctx.stroke();
+    } else if (boss.attack.type === 'laser') {
+      const chargeR = Math.max(8, 16 + prog * 30);
+      const orbX = bx - bossW * 0.36;
+      const orbY = by - bossH * 0.56;
+      const orbGrad = ctx.createRadialGradient(orbX, orbY, 2, orbX, orbY, chargeR);
+      orbGrad.addColorStop(0, '#ffffff');
+      orbGrad.addColorStop(0.4, '#f43f5e');
+      orbGrad.addColorStop(1, 'rgba(126, 34, 206, 0)');
+      ctx.fillStyle = orbGrad;
+      ctx.beginPath();
+      ctx.arc(orbX, orbY, chargeR, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = `rgba(244, 63, 94, ${0.28 + prog * 0.45})`;
+      ctx.lineWidth = 2;
+      ctx.setLineDash([8, 6]);
+      ctx.beginPath();
+      ctx.moveTo(orbX, orbY);
+      ctx.lineTo(0, orbY);
+      ctx.stroke();
+      ctx.setLineDash([]);
+    } else {
+      // Melee telegraph eye/aura flare
+      const flareR = Math.max(10, 20 + prog * 24);
+      ctx.fillStyle = `rgba(239, 68, 68, ${0.28 + prog * 0.45})`;
+      ctx.beginPath();
+      ctx.arc(bx - bossW * 0.14, by - bossH * 0.72, flareR, 0, Math.PI * 2);
+      ctx.fill();
     }
-    // Shadow under boss
-    ctx.save();
-    ctx.fillStyle = 'rgba(0,0,0,0.55)';
-    ctx.beginPath();
-    ctx.ellipse(bx, floorY - 6, 80, 20, 0, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.restore();
-
-    ctx.drawImage(sprite, bx - bossW * 0.5, by - bossH * 0.72, bossW, bossH);
     ctx.restore();
   }
 
-  // Boss Attack visual effects
-  if (boss.attack && boss.attack.active) {
-    if (boss.attack.type === 'stomp') {
-      ctx.save();
-      ctx.globalCompositeOperation = 'lighter';
+  // Ground shadow scaled smoothly with Boss height above floor
+  const heightLift = Math.max(0, -boss.lungeY);
+  const shadowScale = Math.max(0.55, 1 - heightLift / 260);
+  ctx.save();
+  ctx.fillStyle = 'rgba(0, 0, 0, 0.52)';
+  ctx.beginPath();
+  ctx.ellipse(bx, floorY - 2, Math.max(20, bossW * 0.34 * shadowScale), 15 * shadowScale, 0, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.restore();
+
+  // Grounded Boss Titan Sprite with natural lunge, stomp tilt, motion-blur ghost & squash-stretch pivoted at feet
+  if (sprite) {
+    // Anime motion-blur afterimage trailing behind Voidrax during high-speed strikes
+    if (
+      boss.attack &&
+      boss.attack.active &&
+      boss.attack.phase === 'strike' &&
+      (boss.pose === 'punch_r' || boss.pose === 'punch_l' || boss.pose === 'kick_r' || boss.pose === 'kick_l')
+    ) {
+      for (const [dx, alpha] of [[34, 0.22], [18, 0.36]] as const) {
+        ctx.save();
+        ctx.translate(bx + dx, by - (boss.pose === 'kick_l' ? 12 : 0));
+        ctx.rotate(boss.tilt * 0.8 + walkTilt);
+        ctx.scale(boss.squashX, boss.squashY);
+        ctx.globalAlpha = alpha;
+        ctx.globalCompositeOperation = 'lighter';
+        ctx.filter = boss.phase === 3 ? 'hue-rotate(-25deg) brightness(1.5)' : 'brightness(1.4) saturate(1.6)';
+        ctx.drawImage(sprite, -bossW * 0.5, -bossH * 0.94, bossW, bossH);
+        ctx.restore();
+      }
+    }
+
+    ctx.save();
+    ctx.translate(bx, by);
+    ctx.rotate(boss.tilt + walkTilt);
+    ctx.scale(boss.squashX, boss.squashY);
+    if (boss.victoryTimer > 0) {
+      ctx.globalAlpha = Math.max(0.15, Math.min(1, boss.victoryTimer / 3.5));
+      ctx.filter = 'brightness(2.1) saturate(0.4)';
+    } else if (boss.hitFlash > 0) {
+      ctx.filter = 'brightness(2.2) contrast(1.35)';
+    } else if (boss.attack && boss.attack.active && boss.attack.phase === 'telegraph') {
+      ctx.filter = 'brightness(1.35) saturate(1.4)';
+    }
+    ctx.drawImage(sprite, -bossW * 0.5, -bossH * 0.94, bossW, bossH);
+    ctx.restore();
+  }
+
+  // Boss Strike visual effects (clamped radii to prevent Canvas IndexSizeError)
+  if (boss.attack && boss.attack.active && boss.attack.phase === 'strike') {
+    const progress = Math.max(
+      0.02,
+      Math.min(1, 1 - boss.attack.timer / Math.max(0.01, boss.attack.maxTimer)),
+    );
+    const atkType = boss.attack.type;
+    ctx.save();
+    ctx.globalCompositeOperation = 'lighter';
+
+    if (atkType === 'stomp') {
+      ctx.globalAlpha = Math.max(0.1, 1 - progress * 0.72);
       ctx.strokeStyle = '#ef4444';
-      ctx.lineWidth = 5;
+      ctx.lineWidth = 6;
       ctx.beginPath();
-      ctx.ellipse(bx, floorY, 130 * (1 - boss.attack.timer), 32 * (1 - boss.attack.timer), 0, 0, Math.PI * 2);
+      ctx.ellipse(
+        bx,
+        floorY,
+        Math.max(4, 210 * progress),
+        Math.max(2, 42 * progress),
+        0,
+        0,
+        Math.PI * 2,
+      );
       ctx.stroke();
-      ctx.restore();
-    } else if (boss.attack.type === 'meteor') {
-      ctx.save();
-      ctx.globalCompositeOperation = 'lighter';
+      ctx.strokeStyle = '#fde047';
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      ctx.ellipse(
+        bx,
+        floorY,
+        Math.max(4, 150 * progress),
+        Math.max(2, 26 * progress),
+        0,
+        0,
+        Math.PI * 2,
+      );
+      ctx.stroke();
+    } else if (atkType === 'meteor') {
       for (let i = 0; i < 3; i++) {
-        const mx = bx - 100 + i * 100;
-        const my = floorY - 180 + (1 - boss.attack.timer) * 180;
+        const mx = Math.max(36, Math.min(world.w - 36, world.w * (0.14 + i * 0.14)));
+        const my = floorY - 290 + progress * 290;
+        const tailGrad = ctx.createLinearGradient(mx + 22, my - 72, mx, my);
+        tailGrad.addColorStop(0, 'rgba(168, 85, 247, 0)');
+        tailGrad.addColorStop(1, 'rgba(244, 63, 94, 0.9)');
+        ctx.strokeStyle = tailGrad;
+        ctx.lineWidth = 14;
+        ctx.lineCap = 'round';
+        ctx.beginPath();
+        ctx.moveTo(mx + 22, my - 72);
+        ctx.lineTo(mx, my);
+        ctx.stroke();
+
         ctx.fillStyle = '#a855f7';
         ctx.beginPath();
-        ctx.arc(mx, my, 12, 0, Math.PI * 2);
+        ctx.arc(mx, my, 14, 0, Math.PI * 2);
         ctx.fill();
         ctx.strokeStyle = '#ffffff';
-        ctx.lineWidth = 2;
+        ctx.lineWidth = 2.6;
         ctx.stroke();
       }
-      ctx.restore();
+    } else if (atkType === 'punch') {
+      const targetX = world.p2.x + 12;
+      const targetY = world.p2.y - 68;
+      const fistX = bx - 52 + (targetX - (bx - 52)) * progress;
+      ctx.globalAlpha = Math.max(0.15, 1 - progress * 0.45);
+      ctx.fillStyle = '#dc2626';
+      ctx.beginPath();
+      ctx.arc(fistX, targetY, Math.max(12, 26 + progress * 24), 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = '#fde047';
+      ctx.lineWidth = 5;
+      ctx.beginPath();
+      ctx.arc(fistX, targetY, Math.max(18, 36 + progress * 34), Math.PI * 0.58, Math.PI * 1.42);
+      ctx.stroke();
+    } else if (atkType === 'kick') {
+      const sweepX = bx - 90 - progress * 95;
+      const sweepY = floorY - 78;
+      ctx.globalAlpha = Math.max(0.12, 1 - progress * 0.5);
+      ctx.strokeStyle = '#c084fc';
+      ctx.lineWidth = 12 * (1 - progress * 0.4);
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      ctx.arc(sweepX, sweepY, Math.max(24, 92), Math.PI * 0.72, Math.PI * 1.52);
+      ctx.stroke();
+      ctx.strokeStyle = '#ffffff';
+      ctx.lineWidth = 4;
+      ctx.beginPath();
+      ctx.arc(sweepX, sweepY, Math.max(24, 92), Math.PI * 0.8, Math.PI * 1.44);
+      ctx.stroke();
+    } else if (atkType === 'slash') {
+      ctx.globalAlpha = Math.max(0.12, 1 - progress * 0.65);
+      for (let i = 0; i < 3; i++) {
+        const sx = world.w * (0.14 + i * 0.11);
+        const sy = floorY - 125 + i * 16;
+        ctx.strokeStyle = i === 1 ? '#ffffff' : '#f43f5e';
+        ctx.lineWidth = 7 - i;
+        ctx.lineCap = 'round';
+        ctx.beginPath();
+        ctx.moveTo(sx + 68, sy - 58);
+        ctx.lineTo(sx - 54, sy + 72);
+        ctx.stroke();
+      }
+    } else if (atkType === 'laser') {
+      const orbX = bx - bossW * 0.36;
+      const beamY = by - bossH * 0.56;
+      const beamH = (44 + Math.sin(time * 52) * 8) * Math.max(0.25, 1 - progress * 0.25);
+      const beamGrad = ctx.createLinearGradient(0, beamY - beamH, 0, beamY + beamH);
+      beamGrad.addColorStop(0, 'rgba(168, 85, 247, 0)');
+      beamGrad.addColorStop(0.25, '#dc2626');
+      beamGrad.addColorStop(0.5, '#ffffff');
+      beamGrad.addColorStop(0.75, '#a855f7');
+      beamGrad.addColorStop(1, 'rgba(168, 85, 247, 0)');
+      ctx.fillStyle = beamGrad;
+      ctx.fillRect(0, beamY - beamH, Math.max(10, orbX), beamH * 2);
+
+      // Muzzle eclipse sphere
+      ctx.fillStyle = '#ffffff';
+      ctx.beginPath();
+      ctx.arc(orbX, beamY, Math.max(12, beamH * 0.72), 0, Math.PI * 2);
+      ctx.fill();
     }
+
+    ctx.restore();
   }
 
   ctx.restore();
@@ -1428,11 +1629,11 @@ function drawBossRaidHud(ctx: CanvasRenderingContext2D, world: ArenaWorld): void
   if (!boss || !boss.active) return;
   const { w, h } = world;
 
-  // Boss Cut-in banner during initial summon
+  // Boss Cut-in banner during initial summon (positioned clearly below top HUD & Top Raiders)
   if (boss.cutinTimer > 0) {
     const cutin = getBossCutinSprite();
     const bannerH = 92;
-    const bannerY = h * 0.28;
+    const bannerY = h * 0.33;
     ctx.save();
     ctx.fillStyle = '#090d16';
     ctx.fillRect(0, bannerY - 4, w, bannerH + 8);
@@ -1442,81 +1643,14 @@ function drawBossRaidHud(ctx: CanvasRenderingContext2D, world: ArenaWorld): void
     if (cutin) {
       ctx.drawImage(cutin, (w - bannerH * 1.77) * 0.5, bannerY, bannerH * 1.77, bannerH);
     }
-    ctx.fillStyle = '#ef4444';
+    ctx.fillStyle = '#090d16';
+    ctx.fillRect(0, bannerY + bannerH + 4, w, 26);
+    ctx.fillStyle = '#f87171';
     ctx.font = "900 13px 'Impact', sans-serif";
     ctx.textAlign = 'center';
-    ctx.fillText('WARNING! RAID BOSS VOIDRAX EMERGES!', w * 0.5, bannerY + bannerH + 22);
+    ctx.textBaseline = 'middle';
+    ctx.fillText('PERINGATAN! VOIDRAX THE ECLIPSE KING!', w * 0.5, bannerY + bannerH + 17);
     ctx.restore();
-  }
-
-  // Sleek JRPG Raid Boss Health Bar (Top Center)
-  ctx.save();
-  const barW = Math.min(320, w - 32);
-  const barH = 14;
-  const barX = (w - barW) * 0.5;
-  const barY = 48;
-
-  // Outer dark background card
-  ctx.fillStyle = 'rgba(9, 14, 24, 0.94)';
-  ctx.strokeStyle = boss.phase === 3 ? '#ea580c' : boss.phase === 2 ? '#a855f7' : '#ef4444';
-  ctx.lineWidth = 1.6;
-  ctx.beginPath();
-  ctx.roundRect(barX - 6, barY - 18, barW + 12, barH + 28, 8);
-  ctx.fill();
-  ctx.stroke();
-
-  // Header info: Name, Phase, Timer
-  ctx.font = "900 9px 'Segoe UI', sans-serif";
-  ctx.fillStyle = '#f87171';
-  ctx.textAlign = 'left';
-  ctx.fillText('VOIDRAX · THE ECLIPSE KING', barX, barY - 5);
-
-  ctx.textAlign = 'center';
-  ctx.fillStyle = boss.phase === 3 ? '#facc15' : boss.phase === 2 ? '#c084fc' : '#fbbf24';
-  ctx.fillText(`PHASE ${boss.phase} ${boss.phase === 3 ? '[BERSERK]' : ''}`, barX + barW * 0.5, barY - 5);
-
-  ctx.textAlign = 'right';
-  ctx.fillStyle = '#f1f5f9';
-  ctx.fillText(`${Math.ceil(boss.hp)} / ${boss.maxHp}`, barX + barW, barY - 5);
-
-  // Health bar fill
-  const pct = Math.max(0, Math.min(1, boss.hp / boss.maxHp));
-  ctx.fillStyle = '#1e293b';
-  ctx.beginPath();
-  ctx.roundRect(barX, barY, barW, barH, 4);
-  ctx.fill();
-
-  const barGrad = ctx.createLinearGradient(barX, barY, barX + barW, barY);
-  if (boss.phase === 3) {
-    barGrad.addColorStop(0, '#f97316');
-    barGrad.addColorStop(1, '#facc15');
-  } else if (boss.phase === 2) {
-    barGrad.addColorStop(0, '#9333ea');
-    barGrad.addColorStop(1, '#f43f5e');
-  } else {
-    barGrad.addColorStop(0, '#dc2626');
-    barGrad.addColorStop(1, '#f87171');
-  }
-  ctx.fillStyle = barGrad;
-  ctx.beginPath();
-  ctx.roundRect(barX, barY, barW * pct, barH, 4);
-  ctx.fill();
-
-  // Segment markers every 20%
-  ctx.fillStyle = 'rgba(0,0,0,0.45)';
-  for (let s = 1; s < 5; s++) {
-    ctx.fillRect(barX + (barW / 5) * s - 0.5, barY, 1, barH);
-  }
-
-  // Top Raiders / MVP Leaderboard preview during raid
-  if (boss.topRaiders.length > 0) {
-    const raiderX = barX;
-    const raiderY = barY + barH + 4;
-    ctx.font = "800 8px 'Segoe UI', sans-serif";
-    ctx.textAlign = 'left';
-    ctx.fillStyle = '#fde047';
-    const topStr = boss.topRaiders.map((r, i) => `${i + 1}.${r.name} (${r.damage})`).join('  ·  ');
-    ctx.fillText(`TOP RAID: ${topStr}`, raiderX, raiderY + 6);
   }
 
   // Boss Defeated Victory Banner
@@ -1526,24 +1660,54 @@ function drawBossRaidHud(ctx: CanvasRenderingContext2D, world: ArenaWorld): void
     ctx.strokeStyle = '#facc15';
     ctx.lineWidth = 3;
     ctx.beginPath();
-    ctx.roundRect(w * 0.1, h * 0.42, w * 0.8, 86, 12);
+    ctx.roundRect(w * 0.08, h * 0.36, w * 0.84, 92, 14);
     ctx.fill();
     ctx.stroke();
 
     ctx.fillStyle = '#facc15';
-    ctx.font = "900 24px 'Impact', sans-serif";
+    ctx.font = "900 25px 'Impact', sans-serif";
     ctx.textAlign = 'center';
-    ctx.fillText('BOSS DEFEATED!', w * 0.5, h * 0.42 + 32);
+    ctx.textBaseline = 'middle';
+    ctx.fillText('BOSS DEFEATED!', w * 0.5, h * 0.36 + 29);
 
     ctx.fillStyle = '#ffffff';
     ctx.font = "800 12px 'Segoe UI', sans-serif";
-    ctx.fillText(`MVP: ${boss.mvpName || 'RAIDERS'} (${boss.mvpDamage} DMG)`, w * 0.5, h * 0.42 + 54);
+    ctx.fillText(
+      `MVP: ${boss.mvpName || 'RAIDERS'} (${boss.mvpDamage.toLocaleString()} DMG)`,
+      w * 0.5,
+      h * 0.36 + 54,
+    );
 
     ctx.fillStyle = '#38bdf8';
-    ctx.font = "700 10px 'Segoe UI', sans-serif";
-    ctx.fillText('+500 KOIN & 100 RAGE DIBAGIKAN!', w * 0.5, h * 0.42 + 72);
+    ctx.font = "800 10px 'Segoe UI', sans-serif";
+    ctx.fillText('+500 KOIN & SPOTLIGHT MVP!', w * 0.5, h * 0.36 + 74);
     ctx.restore();
   }
 
-  ctx.restore();
+  // Raid Failed (Team Wipe) Banner
+  if (boss.defeatTimer > 0) {
+    ctx.save();
+    ctx.fillStyle = 'rgba(20, 7, 12, 0.95)';
+    ctx.strokeStyle = '#ef4444';
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.roundRect(w * 0.08, h * 0.36, w * 0.84, 92, 14);
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.fillStyle = '#ef4444';
+    ctx.font = "900 25px 'Impact', sans-serif";
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText('RAID GAGAL!', w * 0.5, h * 0.36 + 29);
+
+    ctx.fillStyle = '#ffffff';
+    ctx.font = "800 12px 'Segoe UI', sans-serif";
+    ctx.fillText('VOIDRAX MENGHABISI TIM PENONTON!', w * 0.5, h * 0.36 + 54);
+
+    ctx.fillStyle = '#fca5a5';
+    ctx.font = "800 10px 'Segoe UI', sans-serif";
+    ctx.fillText('Kembali ke duel berikutnya...', w * 0.5, h * 0.36 + 74);
+    ctx.restore();
+  }
 }

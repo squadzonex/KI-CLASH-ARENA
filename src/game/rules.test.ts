@@ -4,6 +4,7 @@ import {
   ALL_ARENA_THEMES,
   ALL_STYLE_KEYS,
   ARENA_META,
+  BOSS_ATTACK_META,
   DEFAULT_GIFT_MAPPINGS,
   STYLE_DISPLAY_NAMES,
   SUPER_FORMS,
@@ -33,6 +34,7 @@ import {
   parseTeamVoteFromChat,
   pickHueShiftForViewer,
   pickNextArenaTheme,
+  pickNextBossAttack,
   pickNextMeleeAction,
   pickStyleForViewer,
   pushBeamRatio,
@@ -365,5 +367,47 @@ test('resolveChatRaidDamage and resolveGiftRaidDamage produce energetic co-op da
   assert.equal(resolveGiftRaidDamage(50), 420);
   assert.equal(resolveGiftRaidDamage(10), 210);
   assert.equal(resolveGiftRaidDamage(5), 120);
+});
+
+test('Boss Raid attacks cover 6 varied skills and never repeat consecutively', () => {
+  const raid = initBossRaidState(4000);
+  assert.equal(raid.lungeX, 0);
+  assert.equal(raid.lungeY, 0);
+  assert.equal(raid.tilt, 0);
+  assert.equal(raid.squashX, 1);
+  assert.equal(raid.squashY, 1);
+  assert.equal(raid.pose, 'idle');
+  assert.equal(raid.stepPhase, 0);
+  assert.ok(typeof raid.homeX === 'number' && typeof raid.targetX === 'number');
+  assert.equal(raid.lastAttackType, null);
+  assert.equal(raid.defeatTimer, 0);
+
+  for (const key of ['punch', 'kick', 'slash', 'stomp', 'meteor', 'laser'] as const) {
+    const meta = BOSS_ATTACK_META[key];
+    assert.ok(meta.label.length > 0);
+    assert.ok(meta.telegraph > 0 && meta.strike > 0 && meta.recovery > 0);
+    assert.ok(meta.damage >= 100);
+  }
+
+  const p1Seen = new Set<string>();
+  let prev: 'punch' | 'kick' | 'slash' | 'stomp' | 'meteor' | 'laser' | null = null;
+  for (let i = 0; i < 40; i++) {
+    const move = pickNextBossAttack(1, prev, () => (i * 0.27) % 1);
+    assert.notEqual(move, prev);
+    assert.notEqual(move, 'laser');
+    p1Seen.add(move);
+    prev = move;
+  }
+  assert.ok(p1Seen.has('punch') && p1Seen.has('kick') && p1Seen.has('slash') && p1Seen.has('stomp'));
+
+  const p3Seen = new Set<string>();
+  prev = null;
+  for (let i = 0; i < 60; i++) {
+    const move = pickNextBossAttack(3, prev, () => (i * 0.19) % 1);
+    assert.notEqual(move, prev);
+    p3Seen.add(move);
+    prev = move;
+  }
+  assert.equal(p3Seen.size, 6);
 });
 

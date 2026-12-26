@@ -227,7 +227,7 @@ export interface Afterimage {
   headTilt: number;
   joints: JointPose;
   style: FighterStyle;
-  pose?: 'idle' | 'attack' | 'uppercut' | 'kick' | 'beam' | 'hurt';
+  pose?: 'idle' | 'walk' | 'jump' | 'attack' | 'punch_l' | 'uppercut' | 'kick' | 'kick_l' | 'beam' | 'hurt';
   hueShift?: number;
   powered: boolean;
   life: number;
@@ -468,10 +468,35 @@ export interface BossRaiderEntry {
   hits: number;
 }
 
+export type BossPoseKey =
+  | 'idle'
+  | 'walk'
+  | 'punch_r'
+  | 'punch_l'
+  | 'kick_r'
+  | 'kick_l'
+  | 'jump'
+  | 'laser'
+  | 'hurt';
+
+export type BossRaidAttackType =
+  | 'punch'
+  | 'kick'
+  | 'slash'
+  | 'stomp'
+  | 'meteor'
+  | 'laser';
+
+export type BossRaidAttackPhase = 'telegraph' | 'strike' | 'recovery';
+
 export interface BossRaidAttack {
-  type: 'stomp' | 'meteor' | 'laser';
+  type: BossRaidAttackType;
+  phase: BossRaidAttackPhase;
   timer: number;
+  maxTimer: number;
   active: boolean;
+  hitDone: boolean;
+  targetSide: FighterSide | 'both';
 }
 
 export interface BossRaidState {
@@ -485,14 +510,25 @@ export interface BossRaidState {
   maxTimer: number;
   x: number;
   y: number;
+  homeX: number;
+  targetX: number;
+  stepPhase: number;
+  pose: BossPoseKey;
   scale: number;
+  lungeX: number;
+  lungeY: number;
+  tilt: number;
+  squashX: number;
+  squashY: number;
   hitFlash: number;
   attackCd: number;
+  lastAttackType: BossRaidAttackType | null;
   attack: BossRaidAttack | null;
   raiders: Record<string, BossRaiderEntry>;
   topRaiders: BossRaiderEntry[];
   cutinTimer: number;
   victoryTimer: number;
+  defeatTimer: number;
   mvpName: string | null;
   mvpDamage: number;
 }
@@ -509,6 +545,8 @@ export interface BossRaidHudInfo {
   mvpName: string | null;
   mvpDamage: number;
   victory: boolean;
+  defeated: boolean;
+  activeSkillLabel: string | null;
 }
 
 export interface HudSnapshot {
