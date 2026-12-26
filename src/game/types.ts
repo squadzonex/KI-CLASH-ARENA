@@ -527,6 +527,7 @@ export interface BossRaidState {
   raiders: Record<string, BossRaiderEntry>;
   topRaiders: BossRaiderEntry[];
   cutinTimer: number;
+  phaseTransitionTimer: number;
   victoryTimer: number;
   defeatTimer: number;
   mvpName: string | null;
@@ -547,6 +548,17 @@ export interface BossRaidHudInfo {
   victory: boolean;
   defeated: boolean;
   activeSkillLabel: string | null;
+  phaseTransitionTimer?: number;
+}
+
+export interface NameplateRect {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  badgeX: number;
+  badgeY: number;
+  showBadge: boolean;
 }
 
 export interface HudSnapshot {

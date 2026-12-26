@@ -5,6 +5,7 @@ import {
   ALL_STYLE_KEYS,
   ARENA_META,
   BOSS_ATTACK_META,
+  BOSS_PHASE_META,
   DEFAULT_GIFT_MAPPINGS,
   STYLE_DISPLAY_NAMES,
   SUPER_FORMS,
@@ -28,7 +29,9 @@ import {
   isFighterEnraged,
   isTopGifter,
   isValidWsUrl,
+  layoutNameplates,
   parseChatCommand,
+  parseElementFromChat,
   parseIncomingEvent,
   parseLiveStudioParams,
   parseTeamVoteFromChat,
@@ -410,4 +413,63 @@ test('Boss Raid attacks cover 6 varied skills and never repeat consecutively', (
   }
   assert.equal(p3Seen.size, 6);
 });
+
+test('parseChatCommand supports Beam Clash push and viewer element selection', () => {
+  assert.deepEqual(parseChatCommand('dorong 1'), { kind: 'push', side: 'p1' });
+  assert.deepEqual(parseChatCommand('push kanan'), { kind: 'push', side: 'p2' });
+  assert.deepEqual(parseChatCommand('tekan'), { kind: 'push', side: 'auto' });
+
+  assert.deepEqual(parseChatCommand('api'), { kind: 'element', style: 'solar', side: 'auto' });
+  assert.deepEqual(parseChatCommand('petir 1'), { kind: 'element', style: 'amber', side: 'p1' });
+  assert.deepEqual(parseChatCommand('elemen es 2'), { kind: 'element', style: 'azure', side: 'p2' });
+  assert.deepEqual(parseChatCommand('pilih void'), { kind: 'element', style: 'violet', side: 'auto' });
+  assert.deepEqual(parseChatCommand('magma'), { kind: 'element', style: 'crimson', side: 'auto' });
+  assert.deepEqual(parseChatCommand('angin kanan'), { kind: 'element', style: 'emerald', side: 'p2' });
+
+  // Existing vote & heal commands stay intact
+  assert.deepEqual(parseChatCommand('pilih 1'), { kind: 'vote', side: 'p1' });
+  assert.deepEqual(parseChatCommand('darah'), { kind: 'heal', side: 'auto' });
+  assert.equal(parseElementFromChat('mantap bang'), null);
+});
+
+test('BOSS_PHASE_META escalates tempo and damage across Phases 1, 2, and 3', () => {
+  const raid = initBossRaidState(5000);
+  assert.equal(raid.phaseTransitionTimer, 0);
+  assert.equal(raid.title, BOSS_PHASE_META[1].title);
+
+  assert.ok(BOSS_PHASE_META[1].attackCd > BOSS_PHASE_META[2].attackCd);
+  assert.ok(BOSS_PHASE_META[2].attackCd > BOSS_PHASE_META[3].attackCd);
+  assert.ok(BOSS_PHASE_META[1].damageMult < BOSS_PHASE_META[2].damageMult);
+  assert.ok(BOSS_PHASE_META[2].damageMult < BOSS_PHASE_META[3].damageMult);
+  assert.ok(BOSS_PHASE_META[1].walkSpeed < BOSS_PHASE_META[2].walkSpeed);
+  assert.ok(BOSS_PHASE_META[2].walkSpeed < BOSS_PHASE_META[3].walkSpeed);
+  assert.notEqual(BOSS_PHASE_META[1].title, BOSS_PHASE_META[2].title);
+  assert.notEqual(BOSS_PHASE_META[2].title, BOSS_PHASE_META[3].title);
+});
+
+test('layoutNameplates prevents overlap between fighters, UP NEXT, and TOP WINNERS', () => {
+  const res = layoutNameplates({
+    stageW: 360,
+    stageH: 640,
+    camX: 180,
+    camY: 320,
+    camZoom: 1,
+    p1X: 170,
+    p1Y: 547,
+    p1Wins: 2,
+    p2X: 185,
+    p2Y: 547,
+    p2Wins: 1,
+    hideWinBadge: false,
+    topSafePx: 142,
+    leftObstacle: { right: 126, top: 192, bottom: 345 },
+  });
+
+  const horizSeparated = res.p2.x >= res.p1.x + res.p1.w + 8 || res.p1.x >= res.p2.x + res.p2.w + 8;
+  const vertSeparated = Math.abs(res.p1.y - res.p2.y) >= res.p1.h + 4;
+  assert.ok(horizSeparated || vertSeparated, 'P1 and P2 nameplates must not overlap');
+  assert.ok(res.p1.y >= 142 && res.p2.y >= 142, 'nameplates stay below UP NEXT');
+  assert.ok(res.p1.x >= 134, 'left nameplate clears TOP WINNERS panel when bands overlap');
+});
+
 

@@ -13,6 +13,7 @@ import {
 import { KiClashEngine } from './game/engine';
 import {
   ARENA_META,
+  BOSS_PHASE_META,
   DEFAULT_STUDIO_SETTINGS,
   STYLE_DISPLAY_NAMES,
   colorForName,
@@ -92,6 +93,7 @@ export default function App() {
   const [liveMode, setLiveMode] = useState(false);
   const [wsUrl, setWsUrl] = useState<string>(getDefaultWsUrl);
   const [wsStatus, setWsStatus] = useState<WsConnectionState>('offline');
+  const [bootError, setBootError] = useState<string | null>(null);
   const [tiktokHandle, setTiktokHandle] = useState<string>(loadSavedTiktokHandle);
   const [tiktokStatus, setTiktokStatus] = useState<TikTokConnectionState>({
     status: 'disconnected',
@@ -226,24 +228,30 @@ export default function App() {
     const stage = stageRef.current;
     if (!canvas || !stage) return;
 
-    const engine = new KiClashEngine(
-      canvas,
-      (snapshot) => {
-        setHud(snapshot);
-        document.body.dataset.state = snapshot.bossRaid?.active
-          ? 'boss_raid'
-          : snapshot.winnerText
-            ? 'gameover'
-            : snapshot.beamActive
-              ? 'beam'
-              : snapshot.ultimateActive
-                ? 'ultimate'
-                : 'playing';
-      },
-      (nextSettings) => {
-        setSettings(nextSettings);
-      },
-    );
+    let engine: KiClashEngine;
+    try {
+      engine = new KiClashEngine(
+        canvas,
+        (snapshot) => {
+          setHud(snapshot);
+          document.body.dataset.state = snapshot.bossRaid?.active
+            ? 'boss_raid'
+            : snapshot.winnerText
+              ? 'gameover'
+              : snapshot.beamActive
+                ? 'beam'
+                : snapshot.ultimateActive
+                  ? 'ultimate'
+                  : 'playing';
+        },
+        (nextSettings) => {
+          setSettings(nextSettings);
+        },
+      );
+    } catch (err) {
+      setBootError(err instanceof Error ? err.message : 'Canvas arena gagal diinisialisasi.');
+      return;
+    }
     engineRef.current = engine;
 
     const applySize = () => {
@@ -252,10 +260,14 @@ export default function App() {
     };
     applySize();
 
-    const observer = new ResizeObserver(() => {
-      applySize();
-    });
-    observer.observe(stage);
+    const observer =
+      typeof ResizeObserver !== 'undefined'
+        ? new ResizeObserver(() => {
+            applySize();
+          })
+        : null;
+    observer?.observe(stage);
+    window.addEventListener('resize', applySize);
 
     document.body.dataset.state = 'playing';
     engine.start();
@@ -299,7 +311,8 @@ export default function App() {
     }
 
     return () => {
-      observer.disconnect();
+      observer?.disconnect();
+      window.removeEventListener('resize', applySize);
       engine.destroy();
       engineRef.current = null;
       if (wsRef.current) {
@@ -370,6 +383,26 @@ export default function App() {
     100,
     Math.round((hud.chatHype.current / Math.max(1, hud.chatHype.target)) * 100),
   );
+
+  if (bootError) {
+    return (
+      <main className="flex h-screen w-screen flex-col items-center justify-center bg-[#090e14] p-6 text-center text-slate-100">
+        <div className="max-w-sm rounded-2xl border border-rose-500/40 bg-[#111827] p-6 shadow-2xl">
+          <h1 className="font-anime text-xl font-black tracking-wide text-amber-300">
+            KI CLASH ARENA
+          </h1>
+          <p className="mt-2 text-sm font-semibold text-slate-200">{bootError}</p>
+          <button
+            type="button"
+            onClick={() => window.location.reload()}
+            className="mt-4 cursor-pointer rounded-xl bg-amber-400 px-5 py-2 text-xs font-black text-slate-950 transition hover:bg-amber-300 active:scale-95"
+          >
+            Muat Ulang Game
+          </button>
+        </div>
+      </main>
+    );
+  }
 
   return (
     <main
@@ -493,14 +526,13 @@ export default function App() {
                 <span
                   className={`shrink-0 rounded px-1.5 py-0.5 text-[8px] font-black ${
                     hud.bossRaid.phase === 3
-                      ? 'bg-amber-500 text-slate-950'
+                      ? 'bg-amber-400 text-slate-950'
                       : hud.bossRaid.phase === 2
-                        ? 'bg-purple-600 text-white'
-                        : 'bg-rose-600 text-white'
+                        ? 'bg-rose-600 text-white'
+                        : 'bg-purple-600 text-white'
                   }`}
                 >
-                  PHASE {hud.bossRaid.phase}
-                  {hud.bossRaid.phase === 3 ? ' BERSERK' : hud.bossRaid.phase === 2 ? ' ENRAGED' : ''}
+                  {BOSS_PHASE_META[hud.bossRaid.phase].badgeLabel}
                 </span>
                 <span className="tabular-nums shrink-0 text-slate-200">
                   {hud.bossRaid.timer}s
@@ -869,7 +901,7 @@ export default function App() {
           </div>
           {hud.beamPhase === 'firing' && (
             <>
-              <div className="mt-1.5 w-[68%] overflow-hidden rounded-full border border-amber-300/70 bg-[#09111a]/90 p-0.5">
+              <div className="mt-1.5 w-[72%] overflow-hidden rounded-full border border-amber-300/70 bg-[#09111a]/92 p-0.5">
                 <div className="flex h-2 w-full overflow-hidden rounded-full bg-sky-500">
                   <div
                     className="h-full bg-amber-400 transition-[width] duration-75"
@@ -877,8 +909,19 @@ export default function App() {
                   />
                 </div>
               </div>
-              <div className="mt-1.5 rounded-md border border-amber-300 bg-[#09111a]/90 px-3 py-1 text-[10px] font-black tracking-wide text-white">
-                TAP KIRI / KANAN UNTUK MENDORONG!
+              <div className="mt-1 flex w-[72%] items-center justify-between text-[8.5px] font-black drop-shadow">
+                <span className="tabular-nums text-amber-300">
+                  TIM 1 · {Math.round(hud.beamRatio * 100)}%
+                </span>
+                <span className="tabular-nums text-sky-300">
+                  {Math.round((1 - hud.beamRatio) * 100)}% · TIM 2
+                </span>
+              </div>
+              <div
+                data-testid="beam-clash-prompt"
+                className="mt-1 rounded-md border border-amber-300 bg-[#09111a]/92 px-3 py-1 text-[9.5px] font-black tracking-wide text-white"
+              >
+                KETIK 1 / 2 ATAU DORONG 1 / 2!
               </div>
             </>
           )}
@@ -991,34 +1034,45 @@ export default function App() {
             </div>
           </div>
 
-          <div className="flex max-w-full items-center gap-1.5 truncate rounded-lg bg-[#09111a]/82 px-2.5 py-1 text-[8.5px] font-extrabold text-slate-100">
-            {hud.bossRaid?.active ? (
+          <div className="flex max-w-full items-center gap-1.5 truncate rounded-lg bg-[#09111a]/84 px-2.5 py-1 text-[8.5px] font-extrabold text-slate-100">
+            {hud.beamActive ? (
+              <>
+                <span className="text-amber-300">CLASH:</span>
+                <span className="text-orange-300">1</span>
+                <span aria-hidden="true" className="text-slate-500">/</span>
+                <span className="text-sky-300">2</span>
+                <span aria-hidden="true" className="text-slate-500">·</span>
+                <span className="text-amber-200">dorong 1</span>
+                <span aria-hidden="true" className="text-slate-500">/</span>
+                <span className="text-sky-200">dorong 2</span>
+              </>
+            ) : hud.bossRaid?.active ? (
               <>
                 <span className="text-rose-400">RAID:</span>
                 <span className="text-orange-300">gas</span>
                 <span aria-hidden="true" className="text-slate-500">·</span>
                 <span className="text-sky-300">tembak</span>
                 <span aria-hidden="true" className="text-slate-500">·</span>
-                <span className="text-rose-300">marah</span>
-                <span aria-hidden="true" className="text-slate-500">·</span>
                 <span className="text-amber-200">ult</span>
                 <span aria-hidden="true" className="text-slate-500">·</span>
                 <span className="text-emerald-300">heal</span>
+                <span aria-hidden="true" className="text-slate-500">·</span>
+                <span className="text-yellow-300">api/es/petir</span>
               </>
             ) : (
               <>
                 <span className="text-amber-300">KETIK:</span>
                 <span className="text-sky-300">ikut</span>
                 <span aria-hidden="true" className="text-slate-500">·</span>
-                <span>1 / 2</span>
+                <span>1/2</span>
                 <span aria-hidden="true" className="text-slate-500">·</span>
                 <span className="text-orange-300">gas</span>
-                <span aria-hidden="true" className="text-slate-500">·</span>
-                <span className="text-rose-300">marah</span>
                 <span aria-hidden="true" className="text-slate-500">·</span>
                 <span className="text-emerald-300">heal</span>
                 <span aria-hidden="true" className="text-slate-500">·</span>
                 <span className="text-amber-200">ult</span>
+                <span aria-hidden="true" className="text-slate-500">·</span>
+                <span className="text-yellow-300">api/es/petir</span>
               </>
             )}
           </div>

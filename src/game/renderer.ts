@@ -1,4 +1,4 @@
-import { ARENA_META, colorForName, isFighterEnraged } from './rules';
+import { ARENA_META, BOSS_PHASE_META, colorForName, isFighterEnraged, layoutNameplates } from './rules';
 import {
   SpritePoseKey,
   VfxSpriteKey,
@@ -17,68 +17,93 @@ const SPRITE_SIZE = 192;
 const SPRITE_FOOT_OFFSET = SPRITE_SIZE * 0.94;
 const BEAM_HEIGHT_OFFSET = 90;
 
+function safeDrawImage(
+  ctx: CanvasRenderingContext2D,
+  img: HTMLImageElement | HTMLCanvasElement | null | undefined,
+  dx: number,
+  dy: number,
+  dw: number,
+  dh: number,
+): boolean {
+  if (!img || !Number.isFinite(dx) || !Number.isFinite(dy) || !Number.isFinite(dw) || !Number.isFinite(dh)) {
+    return false;
+  }
+  if (dw <= 0 || dh <= 0) return false;
+  if (img instanceof HTMLImageElement && (!img.complete || img.naturalWidth <= 0 || img.naturalHeight <= 0)) {
+    return false;
+  }
+  try {
+    ctx.drawImage(img, dx, dy, dw, dh);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function drawFloorDestruction(ctx: CanvasRenderingContext2D, world: ArenaWorld): void {
   const { w, floorY, floorDamage, time, arenaTheme } = world;
   const meta = ARENA_META[arenaTheme];
+  const aerialFade = world.flurryClash ? 0.28 : 1;
 
   if (floorDamage > 6) {
     const pct = Math.min(1, floorDamage / 100);
-    const fractureCount = 3 + Math.floor(pct * 9);
-    const glowPulse = 0.32 + Math.sin(time * 5.2) * 0.12;
+    const fractureCount = 2 + Math.floor(pct * 7);
+    const glowPulse = (0.28 + Math.sin(time * 5.2) * 0.1) * aerialFade;
 
     ctx.save();
+    ctx.globalAlpha = aerialFade;
     for (let i = 0; i < fractureCount; i++) {
-      const fx = w * (0.14 + ((i * 0.19 + 0.07) % 0.74));
-      const spread = 24 + pct * 58;
-      const depth = 6 + pct * 22;
+      const fx = w * (0.16 + ((i * 0.19 + 0.08) % 0.68));
+      const spread = 22 + pct * 44;
+      const depth = 4 + pct * 14;
 
       // Glowing under-crack (magma / neon / Ki energy seeping from shattered ground)
-      if (pct >= 0.25) {
+      if (pct >= 0.28) {
         ctx.save();
         ctx.globalCompositeOperation = 'lighter';
         ctx.strokeStyle = meta.fissureGlow;
         ctx.globalAlpha = glowPulse * pct;
-        ctx.lineWidth = 3.5 + pct * 3;
+        ctx.lineWidth = 2.8 + pct * 2.4;
         ctx.lineCap = 'round';
         ctx.beginPath();
         ctx.moveTo(fx, floorY + 2);
-        ctx.lineTo(fx - spread * 0.45, floorY + depth * 0.55);
-        ctx.lineTo(fx + spread * 0.28, floorY + depth);
+        ctx.lineTo(fx - spread * 0.42, floorY + depth * 0.55);
+        ctx.lineTo(fx + spread * 0.26, floorY + depth);
         ctx.moveTo(fx, floorY + 2);
-        ctx.lineTo(fx + spread * 0.5, floorY + depth * 0.48);
+        ctx.lineTo(fx + spread * 0.46, floorY + depth * 0.48);
         ctx.stroke();
         ctx.restore();
       }
 
-      // Sharp anime ink fracture network
+      // Sharp anime ink fracture network anchored flush to the ground plane
       ctx.strokeStyle = meta.fissureColor;
-      ctx.lineWidth = 2 + pct * 1.4;
+      ctx.lineWidth = 1.6 + pct * 1.1;
       ctx.lineCap = 'round';
       ctx.beginPath();
-      ctx.moveTo(fx - spread * 0.7, floorY + 3);
-      ctx.lineTo(fx - spread * 0.22, floorY - 1);
-      ctx.lineTo(fx, floorY + 4);
-      ctx.lineTo(fx + spread * 0.35, floorY + depth * 0.65);
-      ctx.lineTo(fx + spread * 0.78, floorY + 5);
-      ctx.moveTo(fx, floorY + 4);
-      ctx.lineTo(fx - spread * 0.35, floorY + depth);
+      ctx.moveTo(fx - spread * 0.64, floorY + 2);
+      ctx.lineTo(fx - spread * 0.2, floorY);
+      ctx.lineTo(fx, floorY + 3);
+      ctx.lineTo(fx + spread * 0.32, floorY + depth * 0.65);
+      ctx.lineTo(fx + spread * 0.7, floorY + 4);
+      ctx.moveTo(fx, floorY + 3);
+      ctx.lineTo(fx - spread * 0.32, floorY + depth);
       ctx.stroke();
 
-      // Upturned shattered stone slabs when stage damage >= 32%
-      if (pct >= 0.32 && i % 2 === 0) {
-        const tilt = i % 4 === 0 ? -0.34 : 0.32;
-        const slabW = 10 + pct * 11;
-        const slabH = 5 + pct * 7;
+      // Low, grounded rubble chips when stage damage >= 44%
+      if (pct >= 0.44 && i % 2 === 0) {
+        const tilt = i % 4 === 0 ? -0.18 : 0.16;
+        const slabW = 8 + pct * 7;
+        const slabH = 2.5 + pct * 3.5;
         ctx.save();
-        ctx.translate(fx + (i % 4 === 0 ? -12 : 12), floorY + 2);
+        ctx.translate(fx + (i % 4 === 0 ? -10 : 10), floorY + 3);
         ctx.rotate(tilt);
         ctx.fillStyle = meta.rockColor;
         ctx.strokeStyle = INK;
-        ctx.lineWidth = 1.5;
+        ctx.lineWidth = 1.1;
         ctx.beginPath();
         ctx.moveTo(-slabW, 2);
-        ctx.lineTo(-slabW * 0.55, -slabH);
-        ctx.lineTo(slabW * 0.7, -slabH * 0.75);
+        ctx.lineTo(-slabW * 0.52, -slabH);
+        ctx.lineTo(slabW * 0.66, -slabH * 0.7);
         ctx.lineTo(slabW, 2);
         ctx.closePath();
         ctx.fill();
@@ -152,12 +177,12 @@ function drawAnimeBackdrop(ctx: CanvasRenderingContext2D, world: ArenaWorld): vo
         : 0;
 
   const bg = getArenaBgSprite(arenaTheme);
-  if (bg) {
+  if (bg && bg.naturalWidth > 0 && bg.naturalHeight > 0) {
     // Cover-fit painted anime arena with gentle camera parallax overscan
     const targetW = w + padX * 2;
     const targetH = h + padY * 2;
-    const imgAspect = bg.naturalWidth / bg.naturalHeight;
-    const boxAspect = targetW / targetH;
+    const imgAspect = bg.naturalWidth / Math.max(1, bg.naturalHeight);
+    const boxAspect = targetW / Math.max(1, targetH);
     let drawW = targetW;
     let drawH = targetH;
     if (boxAspect > imgAspect) {
@@ -167,7 +192,7 @@ function drawAnimeBackdrop(ctx: CanvasRenderingContext2D, world: ArenaWorld): vo
     }
     const drawX = (w - drawW) * 0.5;
     const drawY = (h - drawH) * 0.5 - 8;
-    ctx.drawImage(bg, drawX, drawY, drawW, drawH);
+    safeDrawImage(ctx, bg, drawX, drawY, drawW, drawH);
 
     // Stage-themed atmospheric lighting bloom
     const pulse = 0.14 + Math.sin(time * 1.5) * 0.04;
@@ -338,34 +363,35 @@ function drawOrganicKiAura(
   }
 
   if (auraImg) {
-    const flickerX = 1 + Math.sin(time * 24 + f.bounce) * 0.05;
-    const flickerY = 1 + Math.cos(time * 29 + f.auraPhase) * 0.065;
-    const baseW = (f.style.key === 'solar' ? 182 : 162) * s * 1.12;
-    const baseH = 248 * s * 1.12;
+    const flickerX = 1 + Math.sin(time * 24 + f.bounce) * 0.045;
+    const flickerY = 1 + Math.cos(time * 29 + f.auraPhase) * 0.055;
+    const clampedS = Math.min(1.36, s);
+    const baseW = (f.style.key === 'solar' ? 148 : 138) * clampedS;
+    const baseH = 208 * clampedS;
 
     if (bgMode === 'normal') {
-      const haloR = 122 * s;
-      const halo = ctx.createRadialGradient(f.x, f.y - 84, 10, f.x, f.y - 84, haloR);
-      halo.addColorStop(0, f.style.auraCore + '0.48)');
-      halo.addColorStop(0.45, f.style.auraMid + '0.28)');
+      const haloR = 96 * clampedS;
+      const halo = ctx.createRadialGradient(f.x, f.y - 80, 10, f.x, f.y - 80, haloR);
+      halo.addColorStop(0, f.style.auraCore + '0.32)');
+      halo.addColorStop(0.45, f.style.auraMid + '0.18)');
       halo.addColorStop(1, f.style.auraOuter + '0)');
       ctx.fillStyle = halo;
       ctx.beginPath();
-      ctx.ellipse(f.x, f.y - 84, haloR * 0.85, haloR * 1.15, 0, 0, Math.PI * 2);
+      ctx.ellipse(f.x, f.y - 80, haloR * 0.78, haloR * 1.08, 0, 0, Math.PI * 2);
       ctx.fill();
     }
 
-    // Outer blazing anime flame aura sprite
+    // Outer blazing anime flame aura sprite (tuned so fighters & stage remain crisp)
     ctx.filter = auraFilter;
-    ctx.globalAlpha = bgMode === 'chroma' ? 1.0 : 0.96;
-    ctx.translate(f.x, f.y + 18);
+    ctx.globalAlpha = bgMode === 'chroma' ? 0.92 : 0.68;
+    ctx.translate(f.x, f.y + 16);
     ctx.scale(flickerX, flickerY);
-    ctx.drawImage(auraImg, -baseW * 0.5, -baseH, baseW, baseH);
+    safeDrawImage(ctx, auraImg, -baseW * 0.5, -baseH, baseW, baseH);
 
     // Secondary fast counter-pulsing inner flare
-    ctx.globalAlpha = bgMode === 'chroma' ? 0.65 : 0.45 + Math.sin(time * 32) * 0.14;
+    ctx.globalAlpha = bgMode === 'chroma' ? 0.45 : 0.26 + Math.sin(time * 32) * 0.08;
     ctx.scale(-0.84, 0.94);
-    ctx.drawImage(auraImg, -baseW * 0.5, -baseH * 0.96, baseW, baseH);
+    safeDrawImage(ctx, auraImg, -baseW * 0.5, -baseH * 0.96, baseW, baseH);
     ctx.filter = 'none';
     ctx.restore();
     return;
@@ -404,7 +430,7 @@ function drawSpriteAfterimage(
   ctx.translate(x, y);
   ctx.scale(facing, 1);
   ctx.rotate(tilt * 0.28);
-  ctx.drawImage(sil, -SPRITE_SIZE * 0.5, -SPRITE_FOOT_OFFSET, SPRITE_SIZE, SPRITE_SIZE);
+  safeDrawImage(ctx, sil, -SPRITE_SIZE * 0.5, -SPRITE_FOOT_OFFSET, SPRITE_SIZE, SPRITE_SIZE);
   ctx.filter = 'none';
   ctx.restore();
 }
@@ -612,7 +638,8 @@ function drawFighter(ctx: CanvasRenderingContext2D, world: ArenaWorld, f: Fighte
       ctx.globalCompositeOperation = 'lighter';
       ctx.globalAlpha = 0.42 + Math.sin(world.time * 24) * 0.1;
       const pulse = 1.055;
-      ctx.drawImage(
+      safeDrawImage(
+        ctx,
         rim,
         -SPRITE_SIZE * 0.5 * pulse,
         -SPRITE_FOOT_OFFSET * pulse + 6,
@@ -627,7 +654,8 @@ function drawFighter(ctx: CanvasRenderingContext2D, world: ArenaWorld, f: Fighte
   if (f.hueShift) {
     ctx.filter = `hue-rotate(${f.hueShift}deg)`;
   }
-  ctx.drawImage(
+  safeDrawImage(
+    ctx,
     sprite,
     -SPRITE_SIZE * 0.5,
     -SPRITE_FOOT_OFFSET,
@@ -647,7 +675,8 @@ function drawFighter(ctx: CanvasRenderingContext2D, world: ArenaWorld, f: Fighte
       const hitA = f.hitFlash > 0 ? Math.min(0.75, (f.hitFlash / 0.14) * 0.85) : 0;
       const trA = f.transformFlash > 0.35 ? (f.transformFlash - 0.35) / 0.35 * 0.72 : 0;
       ctx.globalAlpha = Math.max(hitA, trA);
-      ctx.drawImage(
+      safeDrawImage(
+        ctx,
         flashSil,
         -SPRITE_SIZE * 0.5,
         -SPRITE_FOOT_OFFSET,
@@ -661,16 +690,13 @@ function drawFighter(ctx: CanvasRenderingContext2D, world: ArenaWorld, f: Fighte
   ctx.restore();
 }
 
-function drawNameplate(
+function drawSingleNameplate(
   ctx: CanvasRenderingContext2D,
   f: Fighter,
   time: number,
-  stageW: number,
-  hideWinBadge = false,
+  rect: { x: number; y: number; w: number; h: number; badgeX: number; badgeY: number; showBadge: boolean },
 ): void {
-  const pw = 96;
-  const x = Math.max(8, Math.min(stageW - pw - 8, f.x - pw * 0.5));
-  const y = Math.max(122, f.y - 208);
+  const { x, y, w: pw } = rect;
   const hpPct = Math.max(0, f.hp / f.maxHp);
   const trailPct = Math.max(hpPct, Math.min(1, f.displayHp / f.maxHp));
 
@@ -756,10 +782,9 @@ function drawNameplate(
     ctx.fill();
   }
 
-  if (f.wins >= 1 && !hideWinBadge) {
-    const rawBx = f.side === 'p1' ? x - 19 : x + pw + 19;
-    const bx = Math.max(22, Math.min(stageW - 22, rawBx));
-    const by = y + 58 + Math.sin(time * 4.5) * 2.5;
+  if (rect.showBadge) {
+    const bx = rect.badgeX;
+    const by = rect.badgeY + Math.sin(time * 4.5) * 2;
     ctx.fillStyle = '#0b1019';
     ctx.beginPath();
     ctx.roundRect(bx - 15.5, by - 15.5, 31, 31, 8);
@@ -775,6 +800,31 @@ function drawNameplate(
     ctx.fillText('WINS', bx, by + 8.5);
   }
   ctx.restore();
+}
+
+function drawNameplates(ctx: CanvasRenderingContext2D, world: ArenaWorld, hideWinBadge: boolean): void {
+  const layout = layoutNameplates({
+    stageW: world.w,
+    stageH: world.h,
+    camX: world.camera.x,
+    camY: world.camera.y,
+    camZoom: world.camera.zoom,
+    p1X: world.p1.x,
+    p1Y: world.p1.y,
+    p1Wins: world.p1.wins,
+    p2X: world.p2.x,
+    p2Y: world.p2.y,
+    p2Wins: world.p2.wins,
+    hideWinBadge,
+    topSafePx: 142,
+    leftObstacle: {
+      right: 126,
+      top: world.h * 0.30,
+      bottom: world.h * 0.54,
+    },
+  });
+  drawSingleNameplate(ctx, world.p1, world.time, layout.p1);
+  drawSingleNameplate(ctx, world.p2, world.time, layout.p2);
 }
 
 function drawBeamShaft(
@@ -803,11 +853,11 @@ function drawBeamShaft(
     ctx.translate(xStart, y);
     ctx.scale(dir, 1);
     // Align muzzle ring flare cleanly right over caster's palms
-    ctx.drawImage(beamImg, -len * 0.11, -beamH * 0.5, len * 1.14, beamH);
+    safeDrawImage(ctx, beamImg, -len * 0.11, -beamH * 0.5, len * 1.14, beamH);
     // Secondary shimmering core pass on canyon background
     if (bgMode === 'normal') {
       ctx.globalAlpha = 0.55 + Math.sin(time * 46) * 0.15;
-      ctx.drawImage(beamImg, -len * 0.09, -beamH * 0.38, len * 1.1, beamH * 0.76);
+      safeDrawImage(ctx, beamImg, -len * 0.09, -beamH * 0.38, len * 1.1, beamH * 0.76);
     }
     ctx.filter = 'none';
     ctx.restore();
@@ -873,7 +923,7 @@ function drawUltimateSequence(ctx: CanvasRenderingContext2D, world: ArenaWorld):
       // Keep source-over so the obsidian gravity core stays deep & crisp!
       ctx.translate(sx, sy);
       ctx.rotate(time * 1.6);
-      ctx.drawImage(orbImg, -r * 1.4, -r * 1.4, r * 2.8, r * 2.8);
+      safeDrawImage(ctx, orbImg, -r * 1.4, -r * 1.4, r * 2.8, r * 2.8);
     } else {
       const outer = ctx.createRadialGradient(sx, sy, 8, sx, sy, r * 1.4);
       outer.addColorStop(0, '#1e1b4b');
@@ -1006,7 +1056,7 @@ function drawBeamClash(ctx: CanvasRenderingContext2D, world: ArenaWorld): void {
   const pulse = 58 + Math.sin(time * 34) * 9;
   if (clashImg) {
     ctx.rotate(time * 1.4);
-    ctx.drawImage(clashImg, -pulse * 1.25, -pulse * 1.25, pulse * 2.5, pulse * 2.5);
+    safeDrawImage(ctx, clashImg, -pulse * 1.25, -pulse * 1.25, pulse * 2.5, pulse * 2.5);
   } else {
     const core = ctx.createRadialGradient(0, 0, 4, 0, 0, pulse * 1.4);
     core.addColorStop(0, '#ffffff');
@@ -1022,12 +1072,26 @@ function drawBeamClash(ctx: CanvasRenderingContext2D, world: ArenaWorld): void {
 
 export function renderArena(ctx: CanvasRenderingContext2D, world: ArenaWorld): void {
   const { w, h, camera } = world;
+  if (!Number.isFinite(w) || !Number.isFinite(h) || w <= 0 || h <= 0) return;
+
+  ctx.globalAlpha = 1;
+  ctx.globalCompositeOperation = 'source-over';
+  ctx.filter = 'none';
+  ctx.shadowBlur = 0;
+  ctx.setLineDash([]);
   ctx.clearRect(0, 0, w, h);
 
+  const safeZoom = Math.max(0.9, Math.min(1.8, Number.isFinite(camera.zoom) ? camera.zoom : 1));
+  const safeCamX = Number.isFinite(camera.x) ? camera.x : w * 0.5;
+  const safeCamY = Number.isFinite(camera.y) ? camera.y : h * 0.5;
+  const safeShakeX = Number.isFinite(camera.shakeX) ? camera.shakeX : 0;
+  const safeShakeY = Number.isFinite(camera.shakeY) ? camera.shakeY : 0;
+
   ctx.save();
-  ctx.translate(w * 0.5 + camera.shakeX, h * 0.5 + camera.shakeY);
-  ctx.scale(camera.zoom, camera.zoom);
-  ctx.translate(-camera.x, -camera.y);
+  try {
+    ctx.translate(w * 0.5 + safeShakeX, h * 0.5 + safeShakeY);
+    ctx.scale(safeZoom, safeZoom);
+    ctx.translate(-safeCamX, -safeCamY);
 
   drawAnimeBackdrop(ctx, world);
 
@@ -1177,7 +1241,7 @@ export function renderArena(ctx: CanvasRenderingContext2D, world: ArenaWorld): v
     ctx.globalAlpha = Math.min(1, p * 1.25);
     if (impactImg) {
       const sz = st.outerR * 2.55 * (1.18 - p * 0.25);
-      ctx.drawImage(impactImg, -sz * 0.5, -sz * 0.5, sz, sz);
+      safeDrawImage(ctx, impactImg, -sz * 0.5, -sz * 0.5, sz, sz);
     } else {
       ctx.fillStyle = st.color;
       ctx.beginPath();
@@ -1199,7 +1263,7 @@ export function renderArena(ctx: CanvasRenderingContext2D, world: ArenaWorld): v
       const sz = Math.max(46, o.r * 5.6);
       ctx.translate(o.x, o.y - 16);
       ctx.rotate(ang);
-      ctx.drawImage(blastImg, -sz * 0.72, -sz * 0.5, sz, sz);
+      safeDrawImage(ctx, blastImg, -sz * 0.72, -sz * 0.5, sz, sz);
     } else {
       const g = ctx.createRadialGradient(o.x, o.y - 16, 1, o.x, o.y - 16, o.r * 2.4);
       g.addColorStop(0, '#ffffff');
@@ -1258,8 +1322,7 @@ export function renderArena(ctx: CanvasRenderingContext2D, world: ArenaWorld): v
 
   const hideWinBadge = Boolean(world.beamClash || world.ultimateSeq);
   if (!world.bossRaid?.active) {
-    drawNameplate(ctx, world.p1, world.time, world.w, hideWinBadge);
-    drawNameplate(ctx, world.p2, world.time, world.w, hideWinBadge);
+    drawNameplates(ctx, world, hideWinBadge);
   }
 
   for (const ft of world.floatTexts) {
@@ -1279,8 +1342,14 @@ export function renderArena(ctx: CanvasRenderingContext2D, world: ArenaWorld): v
     ctx.fillText(ft.text, 0, 0);
     ctx.restore();
   }
-
-  ctx.restore();
+  } finally {
+    ctx.restore();
+    ctx.globalAlpha = 1;
+    ctx.globalCompositeOperation = 'source-over';
+    ctx.filter = 'none';
+    ctx.shadowBlur = 0;
+    ctx.setLineDash([]);
+  }
 
   if (world.koSlowMoTimer > 0 && world.backgroundMode === 'normal') {
     const slowStrength = Math.min(1, world.koSlowMoTimer / 0.55);
@@ -1360,17 +1429,16 @@ function drawBossRaid(ctx: CanvasRenderingContext2D, world: ArenaWorld): void {
 
   ctx.save();
 
-  // Dark pulsing vortex aura centered on Voidrax's torso
+  // Dark pulsing vortex aura centered on Voidrax's torso (escalates per Phase 1/2/3)
+  const pMeta = BOSS_PHASE_META[boss.phase];
   const auraR = Math.max(
     40,
-    bossH * (boss.phase === 3 ? 0.65 : 0.58) + Math.sin(time * 5.2) * 14,
+    bossH * (boss.phase === 3 ? 0.68 : boss.phase === 2 ? 0.62 : 0.56) +
+      Math.sin(time * (boss.phase === 3 ? 7.2 : 5.2)) * 14,
   );
   const auraGrad = ctx.createRadialGradient(bx, chestY, 24, bx, chestY, auraR);
-  auraGrad.addColorStop(
-    0,
-    boss.phase === 3 ? 'rgba(245, 158, 11, 0.46)' : 'rgba(168, 85, 247, 0.48)',
-  );
-  auraGrad.addColorStop(0.5, 'rgba(185, 28, 28, 0.36)');
+  auraGrad.addColorStop(0, pMeta.auraPrimary);
+  auraGrad.addColorStop(0.52, pMeta.auraSecondary);
   auraGrad.addColorStop(1, 'rgba(0, 0, 0, 0)');
   ctx.save();
   ctx.globalCompositeOperation = 'lighter';
@@ -1379,13 +1447,59 @@ function drawBossRaid(ctx: CanvasRenderingContext2D, world: ArenaWorld): void {
   ctx.arc(bx, chestY, auraR, 0, Math.PI * 2);
   ctx.fill();
 
-  // Purple/Crimson crackling lightning arcs from boss chest
-  const arcCount = boss.phase === 3 ? 6 : 4;
+  // Phase 2 & 3 rotating overdrive / supernova rings & orbiting shards
+  if (boss.phase >= 2) {
+    ctx.save();
+    ctx.translate(bx, chestY);
+    ctx.rotate(time * (boss.phase === 3 ? 2.1 : 1.25));
+    ctx.strokeStyle = boss.phase === 3 ? 'rgba(250, 204, 21, 0.58)' : 'rgba(244, 63, 94, 0.5)';
+    ctx.lineWidth = boss.phase === 3 ? 3 : 2.2;
+    ctx.setLineDash(boss.phase === 3 ? [14, 10] : [18, 14]);
+    ctx.beginPath();
+    ctx.arc(0, 0, bossH * (boss.phase === 3 ? 0.44 : 0.39), 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.setLineDash([]);
+
+    const shardCount = boss.phase === 3 ? 5 : 3;
+    for (let s = 0; s < shardCount; s++) {
+      const sa = (s * Math.PI * 2) / shardCount;
+      const sr = bossH * (boss.phase === 3 ? 0.46 : 0.41);
+      ctx.fillStyle = s % 2 === 0 ? pMeta.accentHex : '#ffffff';
+      ctx.beginPath();
+      ctx.arc(Math.cos(sa) * sr, Math.sin(sa) * sr, boss.phase === 3 ? 4.5 : 3.5, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.restore();
+
+    if (boss.phase === 3) {
+      ctx.save();
+      ctx.translate(bx, chestY);
+      ctx.rotate(-time * 1.65);
+      ctx.strokeStyle = 'rgba(192, 132, 252, 0.48)';
+      ctx.lineWidth = 2;
+      ctx.setLineDash([8, 12]);
+      ctx.beginPath();
+      ctx.arc(0, 0, bossH * 0.52, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.restore();
+    }
+  }
+
+  // Purple/Crimson/Gold crackling lightning arcs from boss chest
+  const arcCount = boss.phase === 3 ? 7 : boss.phase === 2 ? 5 : 4;
   for (let i = 0; i < arcCount; i++) {
     const ang = (i * Math.PI * 2) / arcCount + Math.sin(time * 7 + i) * 0.45;
-    const len = 62 + Math.sin(time * 12 + i) * 26;
-    ctx.strokeStyle = i % 2 === 0 ? '#c084fc' : boss.phase === 3 ? '#f59e0b' : '#ef4444';
-    ctx.lineWidth = 2.4;
+    const len = (boss.phase === 3 ? 74 : 62) + Math.sin(time * 12 + i) * 26;
+    ctx.strokeStyle =
+      boss.phase === 3
+        ? i % 2 === 0
+          ? '#facc15'
+          : '#c084fc'
+        : i % 2 === 0
+          ? '#c084fc'
+          : '#f43f5e';
+    ctx.lineWidth = boss.phase === 3 ? 2.8 : 2.2;
     ctx.beginPath();
     ctx.moveTo(bx, chestY);
     const midX = bx + Math.cos(ang) * len * 0.52 + Math.sin(time * 22 + i) * 8;
@@ -1474,7 +1588,7 @@ function drawBossRaid(ctx: CanvasRenderingContext2D, world: ArenaWorld): void {
         ctx.globalAlpha = alpha;
         ctx.globalCompositeOperation = 'lighter';
         ctx.filter = boss.phase === 3 ? 'hue-rotate(-25deg) brightness(1.5)' : 'brightness(1.4) saturate(1.6)';
-        ctx.drawImage(sprite, -bossW * 0.5, -bossH * 0.94, bossW, bossH);
+        safeDrawImage(ctx, sprite, -bossW * 0.5, -bossH * 0.94, bossW, bossH);
         ctx.restore();
       }
     }
@@ -1482,7 +1596,8 @@ function drawBossRaid(ctx: CanvasRenderingContext2D, world: ArenaWorld): void {
     ctx.save();
     ctx.translate(bx, by);
     ctx.rotate(boss.tilt + walkTilt);
-    ctx.scale(boss.squashX, boss.squashY);
+    const phasePulse = boss.phase === 3 ? 1.03 + Math.sin(time * 6) * 0.02 : 1;
+    ctx.scale(boss.squashX * phasePulse, boss.squashY * phasePulse);
     if (boss.victoryTimer > 0) {
       ctx.globalAlpha = Math.max(0.15, Math.min(1, boss.victoryTimer / 3.5));
       ctx.filter = 'brightness(2.1) saturate(0.4)';
@@ -1491,7 +1606,8 @@ function drawBossRaid(ctx: CanvasRenderingContext2D, world: ArenaWorld): void {
     } else if (boss.attack && boss.attack.active && boss.attack.phase === 'telegraph') {
       ctx.filter = 'brightness(1.35) saturate(1.4)';
     }
-    ctx.drawImage(sprite, -bossW * 0.5, -bossH * 0.94, bossW, bossH);
+    safeDrawImage(ctx, sprite, -bossW * 0.5, -bossH * 0.94, bossW, bossH);
+    ctx.filter = 'none';
     ctx.restore();
   }
 
@@ -1641,7 +1757,7 @@ function drawBossRaidHud(ctx: CanvasRenderingContext2D, world: ArenaWorld): void
     ctx.lineWidth = 2.5;
     ctx.strokeRect(0, bannerY - 4, w, bannerH + 8);
     if (cutin) {
-      ctx.drawImage(cutin, (w - bannerH * 1.77) * 0.5, bannerY, bannerH * 1.77, bannerH);
+      safeDrawImage(ctx, cutin, (w - bannerH * 1.77) * 0.5, bannerY, bannerH * 1.77, bannerH);
     }
     ctx.fillStyle = '#090d16';
     ctx.fillRect(0, bannerY + bannerH + 4, w, 26);
@@ -1650,6 +1766,29 @@ function drawBossRaidHud(ctx: CanvasRenderingContext2D, world: ArenaWorld): void
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
     ctx.fillText('PERINGATAN! VOIDRAX THE ECLIPSE KING!', w * 0.5, bannerY + bannerH + 17);
+    ctx.restore();
+  }
+
+  // Phase 2 / Phase 3 dramatic escalation banner
+  if (boss.phaseTransitionTimer > 0 && boss.cutinTimer <= 0 && boss.victoryTimer <= 0 && boss.defeatTimer <= 0) {
+    const pMeta = BOSS_PHASE_META[boss.phase];
+    const alpha = Math.min(1, boss.phaseTransitionTimer / 0.45);
+    const bannerY = h * 0.34;
+    ctx.save();
+    ctx.globalAlpha = alpha;
+    ctx.fillStyle = 'rgba(7, 10, 19, 0.92)';
+    ctx.fillRect(0, bannerY, w, 58);
+    ctx.fillStyle = pMeta.accentHex;
+    ctx.fillRect(0, bannerY, w, 3);
+    ctx.fillRect(0, bannerY + 55, w, 3);
+    ctx.fillStyle = pMeta.accentHex;
+    ctx.font = "900 11px 'Segoe UI', sans-serif";
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(`VOIDRAX · ${pMeta.badgeLabel}`, w * 0.5, bannerY + 18);
+    ctx.fillStyle = '#ffffff';
+    ctx.font = "900 21px 'Impact', 'Arial Black', sans-serif";
+    ctx.fillText(pMeta.title, w * 0.5, bannerY + 38);
     ctx.restore();
   }
 

@@ -315,18 +315,60 @@ async function startServer(): Promise<void> {
   });
 
   if (!IS_PROD) {
+    const spritesDir = path.resolve(__dirname, 'src', 'assets', 'sprites');
+    app.get('/src/assets/sprites/:file', (req, res, next) => {
+      const safeName = path.basename(String(req.params.file || ''));
+      if (!safeName.endsWith('.webp')) {
+        next();
+        return;
+      }
+      const targetPath = path.resolve(spritesDir, safeName);
+      if (!targetPath.startsWith(spritesDir + path.sep) || !fs.existsSync(targetPath)) {
+        next();
+        return;
+      }
+      res.setHeader('Cache-Control', 'public, max-age=86400');
+      res.type('image/webp');
+      res.sendFile(targetPath);
+    });
+
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: { middlewareMode: true, allowedHosts: true },
       appType: 'spa',
     });
     app.use(vite.middlewares);
   } else {
     const distDir = path.resolve(__dirname, 'dist');
     if (fs.existsSync(distDir)) {
-      app.use(express.static(distDir));
+      app.use(
+        express.static(distDir, {
+          setHeaders(res, filePath) {
+            if (filePath.endsWith('index.html')) {
+              res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+            } else if (filePath.includes(`${path.sep}assets${path.sep}`) && !filePath.includes(`${path.sep}src${path.sep}assets${path.sep}`)) {
+              res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+            } else if (filePath.endsWith('.webp') || filePath.endsWith('.png') || filePath.endsWith('.jpg')) {
+              res.setHeader('Cache-Control', 'public, max-age=86400');
+            }
+          },
+        }),
+      );
+      app.get(/^\/(assets|src\/assets)\//, (_req, res) => {
+        res.status(404).end('Asset not found');
+      });
       app.get('*', (_req, res) => {
+        res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
         res.sendFile(path.join(distDir, 'index.html'));
+      });
+    } else {
+      app.get('*', (_req, res) => {
+        res
+          .status(503)
+          .type('html')
+          .send(
+            '<!doctype html><html lang="id"><body style="margin:0;background:#090e14;color:#f8fafc;font-family:sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;text-align:center"><div><h2 style="color:#fcd34d">KI CLASH ARENA</h2><p>Folder build <b>dist/</b> belum tersedia. Jalankan <code>npm run build</code> terlebih dahulu.</p></div></body></html>',
+          );
       });
     }
   }

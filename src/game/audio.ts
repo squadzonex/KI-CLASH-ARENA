@@ -377,7 +377,6 @@ class AnimeAudioFX {
 
   private canPlay(): boolean {
     if (this.muted) return false;
-    this.unlock();
     return Boolean(this.ctx && this.ctx.state === 'running');
   }
 

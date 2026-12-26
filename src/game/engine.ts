@@ -4,6 +4,7 @@ import {
   ALL_STYLE_KEYS,
   ARENA_META,
   BOSS_ATTACK_META,
+  BOSS_PHASE_META,
   BOSS_RAID_CONFIG,
   DEFAULT_NAMES,
   DEFAULT_STUDIO_SETTINGS,
@@ -144,6 +145,7 @@ function makeFighter(
 export class KiClashEngine {
   private canvas: HTMLCanvasElement;
   private ctx: CanvasRenderingContext2D;
+  private dpr = 1;
   private onHudUpdate: (snap: HudSnapshot) => void;
   private onSettingsUpdate: (settings: StudioSettings) => void;
   private world: ArenaWorld;
@@ -206,7 +208,7 @@ export class KiClashEngine {
 
     const w = 360;
     const h = 640;
-    const floorY = h * 0.81;
+    const floorY = h * 0.855;
     const initialArena = this.settings.arenaMode === 'auto' ? 'canyon' : this.settings.arenaMode;
 
     this.world = {
@@ -295,6 +297,7 @@ export class KiClashEngine {
 
       try {
         this.update(dt);
+        this.ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
         renderArena(this.ctx, this.world);
       } catch (err) {
         console.error('Arena frame error:', err);
@@ -317,10 +320,11 @@ export class KiClashEngine {
 
   public resize(width: number, height: number): void {
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    this.dpr = dpr;
     const w = Math.max(240, width);
     const h = Math.max(360, height);
     const prevFloorY = this.world.floorY;
-    const newFloorY = h * 0.81;
+    const newFloorY = h * 0.855;
 
     this.world.w = w;
     this.world.h = h;
@@ -531,7 +535,9 @@ export class KiClashEngine {
     this.spawnSparks(fighter.x, fighter.y - 68, fighter.style.spark, 4, 95, true);
     this.gainRage(fighter, 5, user || 'VOTE');
     if (this.world.beamClash && this.world.beamClash.phase === 'firing') {
-      this.world.beamClash.ratio = pushBeamRatio(this.world.beamClash.ratio, side, 0.035);
+      this.world.beamClash.ratio = pushBeamRatio(this.world.beamClash.ratio, side, 0.055);
+      this.spawnSparks(fighter.x + fighter.facing * 44, this.world.floorY - 72, fighter.style.spark, 8, 190, true);
+      this.addFloatText(fighter.x, fighter.y - 224, '+DORONG!', fighter.style.spark, 15);
     }
     if (user) {
       this.pushNotif(`${user} vote ${fighter.name}!`, side === 'p1' ? '#c2410c' : '#0369a1');
@@ -688,6 +694,27 @@ export class KiClashEngine {
     return Math.random() < 0.5 ? 'p1' : 'p2';
   }
 
+  private applyFighterElement(side: FighterSide, styleKey: FighterStyleKey, user: string): Fighter {
+    const fighter = side === 'p1' ? this.world.p1 : this.world.p2;
+    fighter.style = FIGHTER_STYLES[styleKey];
+    fighter.transformFlash = 0.28;
+    this.viewerStyles.set(user.toLowerCase(), styleKey);
+    this.spawnSparks(fighter.x, fighter.y - 68, fighter.style.spark, 14, 210, true);
+    this.spawnShockRing(fighter.x, this.world.floorY, fighter.style.spark, 64, 18, 3);
+    this.addFloatText(
+      fighter.x,
+      fighter.y - 236,
+      `ELEMEN: ${STYLE_DISPLAY_NAMES[styleKey].toUpperCase()}!`,
+      fighter.style.spark,
+      15,
+    );
+    this.pushNotif(
+      `${user} ubah ${fighter.name} → ${STYLE_DISPLAY_NAMES[styleKey]}!`,
+      fighter.style.gi,
+    );
+    return fighter;
+  }
+
   private canRunChatAction(key: string, cooldownMs: number): boolean {
     const now = performance.now();
     const prev = this.lastChatActionAt[key] || 0;
@@ -748,6 +775,22 @@ export class KiClashEngine {
     this.viewerCommandCounts.set(userKey, streak);
 
     if (this.world.bossRaid && this.world.bossRaid.active && this.world.bossRaid.hp > 0 && this.world.bossRaid.defeatTimer <= 0) {
+      if (cmd.kind === 'element') {
+        const elSide = this.resolveChatSide(userKey, cmd.side);
+        this.applyFighterElement(elSide, cmd.style, user);
+        this.pushChatLog(
+          user,
+          cleanText,
+          STYLE_DISPLAY_NAMES[cmd.style].toUpperCase(),
+          FIGHTER_STYLES[cmd.style].spark,
+          elSide,
+          streak,
+        );
+        this.bumpChatHype(user);
+        this.emitHud();
+        return;
+      }
+
       if (cmd.kind === 'heal') {
         let revivedAny = false;
         for (const f of [this.world.p1, this.world.p2]) {
@@ -796,6 +839,41 @@ export class KiClashEngine {
       const fighter = cmd.side === 'p1' ? this.world.p1 : this.world.p2;
       this.pushChatLog(user, cleanText, `TIM ${cmd.side === 'p1' ? '1' : '2'}`, fighter.style.spark, cmd.side, streak);
       this.castVote(cmd.side, user);
+      this.bumpChatHype(user);
+      this.emitHud();
+      return;
+    }
+
+    if (cmd.kind === 'element') {
+      const elSide = this.resolveChatSide(userKey, cmd.side);
+      this.applyFighterElement(elSide, cmd.style, user);
+      this.pushChatLog(
+        user,
+        cleanText,
+        STYLE_DISPLAY_NAMES[cmd.style].toUpperCase(),
+        FIGHTER_STYLES[cmd.style].spark,
+        elSide,
+        streak,
+      );
+      this.bumpChatHype(user);
+      this.emitHud();
+      return;
+    }
+
+    if (cmd.kind === 'push') {
+      const pushSide = this.resolveChatSide(userKey, cmd.side);
+      const fighter = pushSide === 'p1' ? this.world.p1 : this.world.p2;
+      if (this.world.beamClash && this.world.beamClash.phase === 'firing') {
+        this.world.beamClash.ratio = pushBeamRatio(this.world.beamClash.ratio, pushSide, 0.065);
+        this.spawnSparks(fighter.x + fighter.facing * 46, this.world.floorY - 72, fighter.style.spark, 11, 220, true);
+        this.addFloatText(fighter.x, fighter.y - 224, 'DORONG +!', fighter.style.spark, 16);
+        this.pushChatLog(user, cleanText, `DORONG ${pushSide === 'p1' ? '1' : '2'}`, '#facc15', pushSide, streak);
+      } else {
+        this.gainRage(fighter, 12, user);
+        this.spawnSparks(fighter.x, fighter.y - 68, fighter.style.spark, 7, 155, true);
+        this.addFloatText(fighter.x, fighter.y - 224, `MAJU! - ${user}`, fighter.style.spark, 14);
+        this.pushChatLog(user, cleanText, 'DORONG', fighter.style.spark, pushSide, streak);
+      }
       this.bumpChatHype(user);
       this.emitHud();
       return;
@@ -1300,6 +1378,7 @@ export class KiClashEngine {
               this.world.bossRaid.attack && this.world.bossRaid.attack.active
                 ? BOSS_ATTACK_META[this.world.bossRaid.attack.type].label
                 : null,
+            phaseTransitionTimer: this.world.bossRaid.phaseTransitionTimer,
           }
         : null,
       winnerText: koBanner ? koBanner.text : null,
@@ -1789,12 +1868,32 @@ export class KiClashEngine {
     const boss = this.world.bossRaid;
     if (!boss || !boss.active || boss.hp <= 0 || boss.defeatTimer > 0) return;
 
+    const prevPhase = boss.phase;
     boss.hp = Math.max(0, boss.hp - damage);
     boss.hitFlash = 0.22;
     if (boss.attack?.phase !== 'strike') {
       boss.pose = 'hurt';
     }
-    boss.phase = computeBossPhase(boss.hp, boss.maxHp);
+    const nextPhase = computeBossPhase(boss.hp, boss.maxHp);
+    boss.phase = nextPhase;
+    if (nextPhase > prevPhase && boss.hp > 0) {
+      const pMeta = BOSS_PHASE_META[nextPhase];
+      boss.title = pMeta.title;
+      boss.phaseTransitionTimer = 2.0;
+      boss.attackCd = Math.min(boss.attackCd, 0.9);
+      this.world.impactFlash = 0.18;
+      this.world.impactFlashInvert = true;
+      this.addTrauma(0.85);
+      this.spawnShockRing(boss.x, boss.y - 108, pMeta.accentHex, 150, 150, 5.5);
+      this.spawnShockRing(boss.x, this.world.floorY, '#ffffff', 165, 36, 4.2);
+      this.spawnSparks(boss.x, boss.y - 110, pMeta.accentHex, 28, 300, true);
+      this.spawnLevitatingRocks(boss.x, 7);
+      AudioFX.impactBoom();
+      this.pushNotif(
+        `VOIDRAX MEMASUKI ${pMeta.badgeLabel}: ${pMeta.title}!`,
+        nextPhase === 3 ? '#d97706' : '#e11d48',
+      );
+    }
 
     const res = recordBossRaidDamage(boss.raiders, sender, damage);
     boss.raiders = res.raiders;
@@ -2537,6 +2636,9 @@ export class KiClashEngine {
       if (boss.cutinTimer > 0) {
         boss.cutinTimer = Math.max(0, boss.cutinTimer - rawDt);
       }
+      if (boss.phaseTransitionTimer > 0) {
+        boss.phaseTransitionTimer = Math.max(0, boss.phaseTransitionTimer - rawDt);
+      }
       if (boss.hitFlash > 0) {
         boss.hitFlash = Math.max(0, boss.hitFlash - dt);
       }
@@ -2631,9 +2733,9 @@ export class KiClashEngine {
         }
         const walkDx = boss.targetX - boss.x;
         if (Math.abs(walkDx) > 10) {
-          const walkSpeed = boss.phase === 3 ? 92 : 72;
+          const walkSpeed = BOSS_PHASE_META[boss.phase].walkSpeed;
           boss.x += Math.sign(walkDx) * Math.min(Math.abs(walkDx), walkSpeed * dt);
-          boss.stepPhase += dt * (boss.phase === 3 ? 9.0 : 7.6);
+          boss.stepPhase += dt * (boss.phase === 3 ? 9.4 : boss.phase === 2 ? 8.4 : 7.4);
           nextPose = 'walk';
           this.bossStepDustCd -= dt;
           if (this.bossStepDustCd <= 0) {
@@ -2733,12 +2835,14 @@ export class KiClashEngine {
           if (boss.attackCd <= 0 && boss.hp > 0 && aliveVanguard.length > 0) {
             const nextType = pickNextBossAttack(boss.phase, boss.lastAttackType);
             const meta = BOSS_ATTACK_META[nextType];
+            const phaseMeta = BOSS_PHASE_META[boss.phase];
+            const telegraphDur = meta.telegraph * phaseMeta.telegraphMult;
             boss.lastAttackType = nextType;
             boss.attack = {
               type: nextType,
               phase: 'telegraph',
-              timer: meta.telegraph,
-              maxTimer: meta.telegraph,
+              timer: telegraphDur,
+              maxTimer: telegraphDur,
               active: true,
               hitDone: false,
               targetSide: meta.target,
@@ -2789,7 +2893,7 @@ export class KiClashEngine {
                 livingTargets.length > 0 ? livingTargets : aliveVanguard.slice(0, 1);
 
               for (const target of finalTargets) {
-                const dmgScale = boss.phase === 3 ? 1.18 : boss.phase === 2 ? 1.06 : 1;
+                const dmgScale = BOSS_PHASE_META[boss.phase].damageMult;
                 const dmg = Math.round(meta.damage * dmgScale * (0.9 + Math.random() * 0.2));
                 target.hp = Math.max(0, target.hp - dmg);
                 target.hitFlash = 0.2;
@@ -2827,9 +2931,12 @@ export class KiClashEngine {
             atk.timer = meta.recovery;
             atk.maxTimer = meta.recovery;
           } else if (atk.phase === 'recovery' && atk.timer <= 0) {
+            const pMeta = BOSS_PHASE_META[boss.phase];
+            const isMelee = atk.type === 'punch' || atk.type === 'kick' || atk.type === 'slash';
+            const followUp = isMelee && Math.random() < pMeta.comboChance;
             atk.active = false;
             boss.attack = null;
-            boss.attackCd = boss.phase === 3 ? 1.5 : boss.phase === 2 ? 2.0 : 2.5;
+            boss.attackCd = followUp ? pMeta.comboCd : pMeta.attackCd;
             this.emitHud();
           }
         }

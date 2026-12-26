@@ -487,6 +487,62 @@ export const BOSS_RAID_CONFIG = {
   maxTimer: 90,
 };
 
+export interface BossPhaseMeta {
+  title: string;
+  badgeLabel: string;
+  attackCd: number;
+  telegraphMult: number;
+  damageMult: number;
+  walkSpeed: number;
+  comboChance: number;
+  comboCd: number;
+  auraPrimary: string;
+  auraSecondary: string;
+  accentHex: string;
+}
+
+export const BOSS_PHASE_META: Record<1 | 2 | 3, BossPhaseMeta> = {
+  1: {
+    title: 'THE ECLIPSE KING',
+    badgeLabel: 'PHASE 1',
+    attackCd: 2.35,
+    telegraphMult: 1.0,
+    damageMult: 1.0,
+    walkSpeed: 72,
+    comboChance: 0,
+    comboCd: 1.5,
+    auraPrimary: 'rgba(168, 85, 247, 0.44)',
+    auraSecondary: 'rgba(185, 28, 28, 0.30)',
+    accentHex: '#f43f5e',
+  },
+  2: {
+    title: 'CRIMSON OVERDRIVE',
+    badgeLabel: 'PHASE 2 OVERDRIVE',
+    attackCd: 1.8,
+    telegraphMult: 0.94,
+    damageMult: 1.1,
+    walkSpeed: 84,
+    comboChance: 0.32,
+    comboCd: 0.85,
+    auraPrimary: 'rgba(225, 29, 72, 0.50)',
+    auraSecondary: 'rgba(168, 85, 247, 0.36)',
+    accentHex: '#fb7185',
+  },
+  3: {
+    title: 'SUPERNOVA BERSERK',
+    badgeLabel: 'PHASE 3 BERSERK',
+    attackCd: 1.32,
+    telegraphMult: 0.86,
+    damageMult: 1.22,
+    walkSpeed: 98,
+    comboChance: 0.48,
+    comboCd: 0.62,
+    auraPrimary: 'rgba(245, 158, 11, 0.54)',
+    auraSecondary: 'rgba(192, 132, 252, 0.40)',
+    accentHex: '#facc15',
+  },
+};
+
 export interface BossAttackMeta {
   label: string;
   telegraph: number;
@@ -606,12 +662,13 @@ export function initBossRaidState(
     squashX: 1,
     squashY: 1,
     hitFlash: 0,
-    attackCd: 2.2,
+    attackCd: BOSS_PHASE_META[1].attackCd,
     lastAttackType: null,
     attack: null,
     raiders: {},
     topRaiders: [],
     cutinTimer: 1.6,
+    phaseTransitionTimer: 0,
     victoryTimer: 0,
     defeatTimer: 0,
     mvpName: null,
@@ -679,6 +736,10 @@ export function resolveChatRaidDamage(cmdKind: string): number {
       return 55;
     case 'rage':
       return 95;
+    case 'push':
+      return 65;
+    case 'element':
+      return 45;
     default:
       return 40;
   }
@@ -914,8 +975,28 @@ export type ChatCommandAction =
   | { kind: 'rage'; side: FighterSide | 'auto' }
   | { kind: 'heal'; side: FighterSide | 'auto' }
   | { kind: 'ultimate'; side: FighterSide | 'auto' }
+  | { kind: 'push'; side: FighterSide | 'auto' }
+  | { kind: 'element'; style: FighterStyleKey; side: FighterSide | 'auto' }
   | { kind: 'flurry' }
   | { kind: 'none' };
+
+const ELEMENT_ALIAS_RULES: Array<{ style: FighterStyleKey; pattern: RegExp }> = [
+  { style: 'solar', pattern: /\b(solar|api|fire|matahari)\b/i },
+  { style: 'azure', pattern: /\b(azure|es|ice|frost|samudra)\b/i },
+  { style: 'violet', pattern: /\b(violet|bayangan|shadow|void|ungu|gelap|rose)\b/i },
+  { style: 'emerald', pattern: /\b(emerald|angin|wind|hijau|alam|jade|zamrud)\b/i },
+  { style: 'crimson', pattern: /\b(crimson|magma|lava|bara|inferno)\b/i },
+  { style: 'amber', pattern: /\b(amber|petir|thunder|kilat|listrik|emas|kuning)\b/i },
+];
+
+export function parseElementFromChat(text: string): FighterStyleKey | null {
+  const normalized = String(text || '').trim().toLowerCase();
+  if (!normalized) return null;
+  for (const rule of ELEMENT_ALIAS_RULES) {
+    if (rule.pattern.test(normalized)) return rule.style;
+  }
+  return null;
+}
 
 function extractOptionalSide(text: string): FighterSide | 'auto' {
   if (/(?:\b1\b|\bp1\b|\bkiri\b|\bleft\b|\bmerah\b)/i.test(text)) return 'p1';
@@ -932,6 +1013,15 @@ export function parseChatCommand(text: string): ChatCommandAction {
   }
   if (/^(2|p2|kanan|right|vote\s*2|tim\s*2|team\s*2|pilih\s*2)\b/.test(normalized)) {
     return { kind: 'vote', side: 'p2' };
+  }
+  if (/^[!]?(dorong|push|tekan|maju)\b/.test(normalized)) {
+    return { kind: 'push', side: extractOptionalSide(normalized) };
+  }
+  if (/^[!]?(elemen|element|ganti|pilih|mode)\s+/.test(normalized)) {
+    const style = parseElementFromChat(normalized);
+    if (style) {
+      return { kind: 'element', style, side: extractOptionalSide(normalized) };
+    }
   }
   if (/^[!]?(join|ikut|antri|masuk|hadir|absen|main)\b/.test(normalized)) {
     return { kind: 'join', side: extractOptionalSide(normalized) };
@@ -953,6 +1043,13 @@ export function parseChatCommand(text: string): ChatCommandAction {
   }
   if (/^[!]?(clash|flurry|adu|duel|bentrok|tabrak)\b/.test(normalized)) {
     return { kind: 'flurry' };
+  }
+  const bareElement = normalized.match(/^[!]?([a-z]+)(?:\s+(?:1|2|p1|p2|kiri|kanan|left|right|merah|biru))?$/i);
+  if (bareElement) {
+    const style = parseElementFromChat(bareElement[1]);
+    if (style) {
+      return { kind: 'element', style, side: extractOptionalSide(normalized) };
+    }
   }
   return { kind: 'none' };
 }
@@ -1105,4 +1202,151 @@ export function parseLiveStudioParams(search: string): {
 export function isValidWsUrl(url: string): boolean {
   const trimmed = url.trim();
   return /^wss?:\/\/[^\s]+$/i.test(trimmed);
+}
+
+export interface NameplateLayoutInput {
+  stageW: number;
+  stageH: number;
+  camX: number;
+  camY: number;
+  camZoom: number;
+  p1X: number;
+  p1Y: number;
+  p1Wins: number;
+  p2X: number;
+  p2Y: number;
+  p2Wins: number;
+  hideWinBadge: boolean;
+  topSafePx?: number;
+  leftObstacle?: { right: number; top: number; bottom: number } | null;
+}
+
+export interface NameplateLayoutResult {
+  p1: { x: number; y: number; w: number; h: number; badgeX: number; badgeY: number; showBadge: boolean };
+  p2: { x: number; y: number; w: number; h: number; badgeX: number; badgeY: number; showBadge: boolean };
+}
+
+function rectsOverlap(
+  ax: number,
+  ay: number,
+  aw: number,
+  ah: number,
+  bx: number,
+  by: number,
+  bw: number,
+  bh: number,
+  pad = 0,
+): boolean {
+  return ax - pad < bx + bw && ax + aw + pad > bx && ay - pad < by + bh && ay + ah + pad > by;
+}
+
+export function layoutNameplates(input: NameplateLayoutInput): NameplateLayoutResult {
+  const pw = 96;
+  const ph = 52;
+  const edgePad = 8;
+  const safeGap = 10;
+  const safeZoom = Math.max(0.9, Math.min(1.8, Number.isFinite(input.camZoom) ? input.camZoom : 1));
+  const topSafe = input.topSafePx ?? 138;
+  const minWorldY = input.camY + (topSafe - input.stageH * 0.5) / safeZoom;
+  const maxWorldY = input.camY + (input.stageH - 110 - input.stageH * 0.5) / safeZoom - ph;
+
+  const worldToScreenY = (wy: number) => (wy - input.camY) * safeZoom + input.stageH * 0.5;
+  const worldToScreenX = (wx: number) => (wx - input.camX) * safeZoom + input.stageW * 0.5;
+  const screenToWorldX = (sx: number) => input.camX + (sx - input.stageW * 0.5) / safeZoom;
+
+  const clampX = (rawX: number) => Math.max(edgePad, Math.min(input.stageW - pw - edgePad, rawX));
+  const clampY = (rawY: number) => Math.max(126, minWorldY, Math.min(Math.max(126, minWorldY, maxWorldY), rawY));
+
+  let x1 = clampX(input.p1X - pw * 0.5);
+  let y1 = clampY(input.p1Y - 210);
+  let x2 = clampX(input.p2X - pw * 0.5);
+  let y2 = clampY(input.p2Y - 210);
+
+  // Keep left side clear of TOP WINNERS / TOP GIFTER overlay when vertical bands intersect
+  const obs = input.leftObstacle;
+  let minAllowedX = edgePad;
+  if (obs) {
+    const obsWorldRight = screenToWorldX(obs.right + 8);
+    const p1IntersectsBand = worldToScreenY(y1) < obs.bottom && worldToScreenY(y1 + ph) > obs.top;
+    const p2IntersectsBand = worldToScreenY(y2) < obs.bottom && worldToScreenY(y2 + ph) > obs.top;
+    if (p1IntersectsBand || p2IntersectsBand) {
+      minAllowedX = Math.max(edgePad, Math.min(input.stageW - pw * 2 - safeGap - edgePad, obsWorldRight));
+    }
+  }
+
+  // Keep P1 on the left and P2 on the right when they approach each other
+  const leftIsP1 = x1 <= x2;
+  let leftX = leftIsP1 ? x1 : x2;
+  let rightX = leftIsP1 ? x2 : x1;
+  let leftY = leftIsP1 ? y1 : y2;
+  let rightY = leftIsP1 ? y2 : y1;
+
+  if (leftX < minAllowedX) leftX = minAllowedX;
+
+  const vertOverlap = Math.abs(leftY - rightY) < ph + 6;
+  if (vertOverlap && rightX < leftX + pw + safeGap) {
+    const overlap = leftX + pw + safeGap - rightX;
+    const shiftLeft = Math.min(Math.max(0, leftX - minAllowedX), overlap * 0.5);
+    leftX -= shiftLeft;
+    rightX += overlap - shiftLeft;
+    if (rightX + pw > input.stageW - edgePad) {
+      const overRight = rightX + pw - (input.stageW - edgePad);
+      rightX -= overRight;
+      leftX = Math.max(minAllowedX, leftX - overRight);
+    }
+    // Fallback vertical stagger if arena width is still too narrow
+    if (rightX < leftX + pw + safeGap) {
+      if (leftY <= rightY) {
+        rightY = clampY(leftY + ph + 8);
+      } else {
+        leftY = clampY(rightY + ph + 8);
+      }
+      if (Math.abs(leftY - rightY) < ph + 4) {
+        const upper = Math.max(126, minWorldY, leftY - ph - 8);
+        if (leftY <= rightY) {
+          leftY = upper;
+        } else {
+          rightY = upper;
+        }
+      }
+    }
+  }
+
+  x1 = leftIsP1 ? leftX : rightX;
+  x2 = leftIsP1 ? rightX : leftX;
+  y1 = leftIsP1 ? leftY : rightY;
+  y2 = leftIsP1 ? rightY : leftY;
+
+  const makeBadge = (
+    selfSide: 'p1' | 'p2',
+    selfX: number,
+    selfY: number,
+    wins: number,
+    oppX: number,
+    oppY: number,
+  ) => {
+    if (wins < 1 || input.hideWinBadge) {
+      return { badgeX: selfX, badgeY: selfY, showBadge: false };
+    }
+    const rawBx = selfSide === 'p1' ? selfX - 18 : selfX + pw + 18;
+    const badgeX = Math.max(20, Math.min(input.stageW - 20, rawBx));
+    const badgeY = selfY + 26;
+    const bLeft = badgeX - 16;
+    const bTop = badgeY - 16;
+    const hitsOpp = rectsOverlap(bLeft, bTop, 32, 32, oppX, oppY, pw, ph, 2);
+    const hitsObs = obs
+      ? worldToScreenX(bLeft) < obs.right + 4 &&
+        worldToScreenY(bTop) < obs.bottom + 4 &&
+        worldToScreenY(bTop + 32) > obs.top - 4
+      : false;
+    return { badgeX, badgeY, showBadge: !hitsOpp && !hitsObs };
+  };
+
+  const b1 = makeBadge('p1', x1, y1, input.p1Wins, x2, y2);
+  const b2 = makeBadge('p2', x2, y2, input.p2Wins, x1, y1);
+
+  return {
+    p1: { x: x1, y: y1, w: pw, h: ph, ...b1 },
+    p2: { x: x2, y: y2, w: pw, h: ph, ...b2 },
+  };
 }
