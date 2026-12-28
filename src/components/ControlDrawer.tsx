@@ -9,12 +9,14 @@ import {
   Palette,
   Plus,
   Radio,
+  RefreshCw,
   RotateCcw,
   Send,
   Skull,
   Sparkles,
   Swords,
   Trash2,
+  Trophy,
   UserPlus,
   Video,
   X,
@@ -23,12 +25,16 @@ import {
 import {
   ALL_ARENA_THEMES,
   ARENA_META,
+  BOSS_INTERVAL_OPTIONS,
+  FIGHTER_HP_OPTIONS,
   GIFT_ACTION_OPTIONS,
   STUDIO_PRESETS,
   STYLE_DISPLAY_NAMES,
   ULTIMATE_MOVES,
+  formatTournamentRoundLabel,
 } from '../game/rules';
 import {
+  ArenaEventType,
   ArenaSelectionMode,
   BackgroundMode,
   FighterSide,
@@ -37,7 +43,9 @@ import {
   GiftMappingRule,
   HudSnapshot,
   StudioSettings,
+  TournamentSize,
 } from '../game/types';
+import { PWAInstallButton } from './PWAInstallButton';
 
 export type WsConnectionState = 'offline' | 'connecting' | 'online';
 type DrawerTab = 'aksi' | 'live' | 'tampilan';
@@ -66,9 +74,11 @@ interface ControlDrawerProps {
   onUpdateSettings: (patch: Partial<StudioSettings>) => void;
   onApplyPreset: (presetId: string) => void;
   onClearSavedData: () => void;
+  onClearCache?: () => void;
   onCycleStyle: (side: FighterSide) => void;
   onJoinViewer: (name?: string) => void;
   onHeal: (side: FighterSide) => void;
+  onTriggerAssist?: (side: FighterSide) => void;
   onPowerUp: (side: FighterSide) => void;
   onRush: (side: FighterSide) => void;
   onVanish: (side: FighterSide) => void;
@@ -81,11 +91,15 @@ interface ControlDrawerProps {
   onResetVotes: () => void;
   onSimulateGift: (giftName: string, user?: string, coins?: number) => void;
   onSimulateTopGifter: (name: string, coins: number) => void;
+  onSimulateReturningViewer?: (name: string) => void;
   onSimulateChat: (user: string, text: string) => void;
   onSpawnOrb: () => void;
+  onTriggerArenaEvent?: (type?: ArenaEventType) => void;
   onStartBossRaid?: (hp?: number) => void;
   onStopBossRaid?: () => void;
   onAttackBossRaid?: (attacker: string, damage: number) => void;
+  onStartTournament?: (size: TournamentSize) => void;
+  onStopTournament?: () => void;
   onToggleLiveMode: () => void;
   onReset: () => void;
 }
@@ -108,9 +122,11 @@ export function ControlDrawer({
   onUpdateSettings,
   onApplyPreset,
   onClearSavedData,
+  onClearCache,
   onCycleStyle,
   onJoinViewer,
   onHeal,
+  onTriggerAssist,
   onPowerUp,
   onRush,
   onVanish,
@@ -123,11 +139,15 @@ export function ControlDrawer({
   onResetVotes,
   onSimulateGift,
   onSimulateTopGifter,
+  onSimulateReturningViewer,
   onSimulateChat,
   onSpawnOrb,
+  onTriggerArenaEvent,
   onStartBossRaid,
   onStopBossRaid,
   onAttackBossRaid,
+  onStartTournament,
+  onStopTournament,
   onToggleLiveMode,
   onReset,
 }: ControlDrawerProps) {
@@ -135,6 +155,8 @@ export function ControlDrawer({
   const [joinName, setJoinName] = useState('');
   const [chatUser, setChatUser] = useState('Rizky');
   const [chatText, setChatText] = useState('');
+  const [simSide, setSimSide] = useState<'auto' | FighterSide>('auto');
+  const [tourneySize, setTourneySize] = useState<TournamentSize>(4);
   const [copiedLiveUrl, setCopiedLiveUrl] = useState(false);
 
   const [newGiftName, setNewGiftName] = useState('');
@@ -176,7 +198,19 @@ export function ControlDrawer({
     }
     const url = `${window.location.origin}${window.location.pathname}?${query.toString()}`;
     try {
-      await navigator.clipboard.writeText(url);
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+        await navigator.clipboard.writeText(url);
+      } else {
+        const ta = document.createElement('textarea');
+        ta.value = url;
+        ta.setAttribute('readonly', '');
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand('copy');
+        document.body.removeChild(ta);
+      }
       setCopiedLiveUrl(true);
       window.setTimeout(() => setCopiedLiveUrl(false), 1800);
     } catch {
@@ -226,7 +260,7 @@ export function ControlDrawer({
   return (
     <aside
       aria-label="Panel Kontrol dan WebSocket Bridge"
-      className="drawer-scroll absolute top-11 right-2.5 z-40 flex max-h-[calc(100%-58px)] w-[min(308px,calc(100%-20px))] flex-col gap-2 overflow-y-auto rounded-2xl border border-slate-500/45 bg-[#0b121c]/96 p-2.5 shadow-2xl"
+      className="drawer-scroll absolute top-[max(2.75rem,calc(env(safe-area-inset-top)+2.25rem))] right-2.5 z-40 flex max-h-[calc(100%-68px-env(safe-area-inset-top)-env(safe-area-inset-bottom))] w-[min(308px,calc(100%-20px))] flex-col gap-2 overflow-y-auto rounded-2xl border border-slate-500/45 bg-[#0b121c]/98 p-2.5 shadow-2xl"
     >
       <div className="flex items-center justify-between border-b border-slate-700/70 pb-1.5">
         <h2 className="text-[11px] font-black tracking-wider text-amber-300">
@@ -305,6 +339,74 @@ export function ControlDrawer({
                 Acak
               </button>
             </form>
+          </section>
+
+          {/* Mini Tournament Chat Bracket (4 / 8 players) */}
+          <section className="rounded-xl border border-amber-400/40 bg-gradient-to-br from-amber-950/45 via-slate-900 to-slate-900 p-2">
+            <div className="flex items-center justify-between pb-1.5">
+              <div className="flex items-center gap-1.5">
+                <Trophy className="h-3.5 w-3.5 text-amber-300" />
+                <span className="font-anime text-[11px] font-black tracking-wide text-amber-200">
+                  MODE TURNAMEN CHAT
+                </span>
+              </div>
+              {hud.tournament?.active && (
+                <span className="rounded bg-amber-400 px-1.5 py-0.5 text-[8.5px] font-black text-slate-950">
+                  {formatTournamentRoundLabel(hud.tournament.round, hud.tournament.maxRounds)}
+                </span>
+              )}
+            </div>
+            {hud.tournament?.active ? (
+              <div className="flex flex-col gap-1.5">
+                <div className="flex items-center justify-between text-[10px] font-bold text-slate-200">
+                  <span className="truncate">
+                    Match {hud.tournament.matchIndex + 1}/{hud.tournament.matches.length}:{' '}
+                    <span className="text-amber-300">{hud.p1Name}</span> vs{' '}
+                    <span className="text-sky-300">{hud.p2Name}</span>
+                  </span>
+                  <span className="tabular-nums shrink-0 text-[9px] text-slate-400">
+                    {hud.tournament.size}P
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => onStopTournament?.()}
+                  className="cursor-pointer rounded-lg border border-slate-600 bg-slate-800 px-2 py-1 text-[10px] font-black text-slate-200 transition hover:border-rose-400 hover:text-rose-200"
+                >
+                  BATALKAN TURNAMEN
+                </button>
+              </div>
+            ) : (
+              <div className="flex items-center gap-1.5">
+                <div className="flex shrink-0 rounded-lg border border-slate-700 bg-slate-950/70 p-0.5">
+                  {([4, 8] as TournamentSize[]).map((sz) => (
+                    <button
+                      key={sz}
+                      type="button"
+                      onClick={() => setTourneySize(sz)}
+                      className={`shrink-0 cursor-pointer rounded-md px-2 py-1 text-[9.5px] font-black whitespace-nowrap transition ${
+                        tourneySize === sz
+                          ? 'bg-amber-400 text-slate-950'
+                          : 'text-slate-300 hover:text-white'
+                      }`}
+                    >
+                      {sz} Pemain
+                    </button>
+                  ))}
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    onStartTournament?.(tourneySize);
+                    onClose();
+                  }}
+                  className="flex min-w-0 flex-1 cursor-pointer items-center justify-center gap-1 rounded-lg bg-amber-400 px-2 py-1.5 text-[10px] font-black whitespace-nowrap text-slate-950 transition hover:bg-amber-300 active:scale-95"
+                >
+                  <Trophy className="h-3 w-3 shrink-0" />
+                  MULAI TURNAMEN
+                </button>
+              </div>
+            )}
           </section>
 
           {/* Boss Raid Co-op System (prominently placed for instant 1-click launch) */}
@@ -499,6 +601,28 @@ export function ControlDrawer({
               <button
                 type="button"
                 onClick={() => {
+                  onTriggerAssist?.('p1');
+                  onClose();
+                }}
+                className="flex cursor-pointer items-center justify-center gap-1 rounded-lg border border-cyan-400/50 bg-cyan-950/70 px-2 py-1.5 text-[10px] font-extrabold whitespace-nowrap text-cyan-200 transition hover:bg-cyan-900/80 active:scale-95"
+              >
+                <Sparkles className="h-3 w-3" />
+                Assist P1
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  onTriggerAssist?.('p2');
+                  onClose();
+                }}
+                className="flex cursor-pointer items-center justify-center gap-1 rounded-lg border border-cyan-400/50 bg-cyan-950/70 px-2 py-1.5 text-[10px] font-extrabold whitespace-nowrap text-cyan-200 transition hover:bg-cyan-900/80 active:scale-95"
+              >
+                <Sparkles className="h-3 w-3" />
+                Assist P2
+              </button>
+              <button
+                type="button"
+                onClick={() => {
                   onPowerUp('p1');
                   onClose();
                 }}
@@ -593,6 +717,44 @@ export function ControlDrawer({
               <Sparkles className="h-3.5 w-3.5" />
               Jatuhkan Orb Bonus (Senzu / Rage)
             </button>
+
+            <div className="flex flex-col gap-1 pt-0.5">
+              <span className="text-[9.5px] font-bold text-amber-200">
+                Event Acak Arena
+              </span>
+              <div className="grid grid-cols-3 gap-1">
+                <button
+                  type="button"
+                  onClick={() => {
+                    onTriggerArenaEvent?.('orb_rain');
+                    onClose();
+                  }}
+                  className="cursor-pointer rounded-lg border border-emerald-400/50 bg-emerald-950/60 px-1 py-1.5 text-[9.5px] font-extrabold text-emerald-200 transition hover:bg-emerald-900 active:scale-95"
+                >
+                  Hujan Orb
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    onTriggerArenaEvent?.('meteor_storm');
+                    onClose();
+                  }}
+                  className="cursor-pointer rounded-lg border border-orange-400/50 bg-orange-950/60 px-1 py-1.5 text-[9.5px] font-extrabold text-orange-200 transition hover:bg-orange-900 active:scale-95"
+                >
+                  Badai Meteor
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    onTriggerArenaEvent?.('ki_surge');
+                    onClose();
+                  }}
+                  className="cursor-pointer rounded-lg border border-yellow-400/50 bg-yellow-950/60 px-1 py-1.5 text-[9.5px] font-extrabold text-yellow-200 transition hover:bg-yellow-900 active:scale-95"
+                >
+                  Badai Ki
+                </button>
+              </div>
+            </div>
 
             <button
               type="button"
@@ -711,6 +873,7 @@ export function ControlDrawer({
                 </>
               )}
             </button>
+            <PWAInstallButton />
           </section>
 
           <section className="flex flex-col gap-1.5 rounded-xl border border-slate-700/60 bg-slate-900/85 p-2">
@@ -755,6 +918,66 @@ export function ControlDrawer({
             </div>
           </section>
 
+          {/* Contextual Idle Auto-Crowd Simulation */}
+          <section className="flex flex-col gap-1.5 rounded-xl border border-slate-700/60 bg-slate-900/85 p-2">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[10px] font-bold text-slate-200">
+                Simulasi Penonton Otomatis (Saat Sepi)
+              </span>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={settings.autoCrowdEnabled}
+                onClick={() =>
+                  onUpdateSettings({ autoCrowdEnabled: !settings.autoCrowdEnabled })
+                }
+                className={`shrink-0 whitespace-nowrap cursor-pointer rounded-md border px-2 py-0.5 text-[9px] font-black transition ${
+                  settings.autoCrowdEnabled
+                    ? hud.autoCrowdIdleActive
+                      ? 'border-amber-300 bg-amber-400 text-slate-950'
+                      : 'border-emerald-300 bg-emerald-400 text-emerald-950'
+                    : 'border-slate-600 bg-slate-800 text-slate-300'
+                }`}
+              >
+                {settings.autoCrowdEnabled
+                  ? hud.autoCrowdIdleActive
+                    ? 'AKTIF · JALAN'
+                    : 'AKTIF'
+                  : 'MATI'}
+              </button>
+            </div>
+            <p className="text-[8.5px] leading-tight text-slate-400">
+              Kirim chat natural otomatis jika live sepi &gt;8s. Langsung jeda saat penonton asli berinteraksi.
+            </p>
+          </section>
+
+          {/* Compact Chat Command Cheat-Sheet */}
+          <section
+            data-testid="chat-cheatsheet"
+            className="flex flex-col gap-1 rounded-xl border border-sky-500/30 bg-slate-900/85 p-2"
+          >
+            <span className="text-[10px] font-bold text-sky-300">
+              Panduan Perintah Chat Penonton
+            </span>
+            <div className="grid grid-cols-2 gap-x-2 gap-y-0.5 text-[8.5px] leading-snug text-slate-200">
+              <div><span className="font-black text-amber-300">ikut</span> · antri main</div>
+              <div><span className="font-black text-orange-300">1 / 2</span> · dukung tim</div>
+              <div><span className="font-black text-orange-300">gas</span> · kombo serang</div>
+              <div><span className="font-black text-sky-300">tembak</span> · bola ki</div>
+              <div><span className="font-black text-emerald-300">heal</span> · +90 HP / revive</div>
+              <div><span className="font-black text-cyan-300">bantu</span> · panggil assist</div>
+              <div><span className="font-black text-amber-200">ult</span> · jurus pamungkas</div>
+              <div><span className="font-black text-rose-300">marah</span> · isi rage</div>
+              <div><span className="font-black text-yellow-300">api/es/petir</span> · reaksi</div>
+              <div><span className="font-black text-purple-300">kuil/kota/kawah</span> · arena</div>
+              <div><span className="font-black text-rose-400">boss</span> · panggil raid</div>
+              <div><span className="font-black text-amber-400">meteor / like</span> · event</div>
+            </div>
+            <p className="text-[8px] leading-tight text-slate-400">
+              5x chat tim sama (6 dtk) = <strong className="text-amber-300">TEAM RUSH</strong>. Anti-spam pintar &amp; filter kata otomatis aktif.
+            </p>
+          </section>
+
           {/* TikTok Live Chat Simulator */}
           <section className="flex flex-col gap-1.5 rounded-xl border border-slate-700/60 bg-slate-900/85 p-2">
             <span className="flex items-center gap-1.5 text-[10px] font-bold text-sky-300">
@@ -797,7 +1020,7 @@ export function ControlDrawer({
               </button>
             </form>
             <div className="flex flex-wrap gap-1">
-              {['ikut', '1', '2', 'gas', 'hajar', 'marah 1', 'tembak', 'heal', 'ult', 'adu'].map((cmd) => (
+              {['ikut', '1', '2', 'gas', 'bantu 1', 'bantu 2', 'hajar', 'marah 1', 'tembak', 'heal', 'ult', 'adu'].map((cmd) => (
                 <button
                   key={cmd}
                   type="button"
@@ -807,6 +1030,64 @@ export function ControlDrawer({
                   {cmd}
                 </button>
               ))}
+            </div>
+            <div className="flex flex-col gap-1 border-t border-slate-700/60 pt-1.5">
+              <div className="flex items-center justify-between gap-1">
+                <span className="text-[9.5px] font-bold text-amber-300">
+                  Tes Elemen &amp; Dorong
+                </span>
+                <div className="flex gap-1">
+                  {(
+                    [
+                      { id: 'auto', label: 'Auto' },
+                      { id: 'p1', label: 'Tim 1' },
+                      { id: 'p2', label: 'Tim 2' },
+                    ] as const
+                  ).map((opt) => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      onClick={() => setSimSide(opt.id)}
+                      className={`cursor-pointer rounded px-1.5 py-0.5 text-[8.5px] font-black transition ${
+                        simSide === opt.id
+                          ? 'bg-amber-400 text-slate-950'
+                          : 'bg-slate-800 text-slate-300 hover:text-white'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+              <div className="flex flex-wrap gap-1">
+                {(['api', 'es', 'petir', 'angin', 'magma', 'void'] as const).map((el) => {
+                  const cmd = simSide === 'p1' ? `${el} 1` : simSide === 'p2' ? `${el} 2` : el;
+                  return (
+                    <button
+                      key={el}
+                      type="button"
+                      onClick={() => onSimulateChat(chatUser.trim() || 'Penonton', cmd)}
+                      className="cursor-pointer rounded border border-amber-400/40 bg-amber-950/50 px-1.5 py-0.5 text-[9px] font-bold text-amber-200 transition hover:border-amber-300 hover:bg-amber-900/70"
+                    >
+                      {cmd}
+                    </button>
+                  );
+                })}
+                <button
+                  type="button"
+                  onClick={() => onSimulateChat(chatUser.trim() || 'Penonton', 'dorong 1')}
+                  className="cursor-pointer rounded border border-orange-400/40 bg-orange-950/60 px-1.5 py-0.5 text-[9px] font-bold text-orange-200 transition hover:border-orange-300"
+                >
+                  dorong 1
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onSimulateChat(chatUser.trim() || 'Penonton', 'dorong 2')}
+                  className="cursor-pointer rounded border border-sky-400/40 bg-sky-950/60 px-1.5 py-0.5 text-[9px] font-bold text-sky-200 transition hover:border-sky-300"
+                >
+                  dorong 2
+                </button>
+              </div>
             </div>
           </section>
 
@@ -868,29 +1149,34 @@ export function ControlDrawer({
             </div>
           </section>
 
-          {/* Top Gifter Spotlight Test */}
-          <section className="flex flex-col gap-1.5 rounded-xl border border-slate-700/60 bg-slate-900/85 p-2">
-            <span className="flex items-center gap-1 text-[10px] font-bold text-amber-300">
-              <Crown className="h-3 w-3" />
-              Sorotan Top Gifter
+          {/* Returning Loyal Viewer Welcome Banner Test */}
+          <section className="flex flex-col gap-1.5 rounded-xl border border-cyan-500/35 bg-slate-900/85 p-2">
+            <span className="flex items-center gap-1 text-[10px] font-bold text-cyan-300">
+              <Sparkles className="h-3 w-3" />
+              Sorotan Penonton Setia
             </span>
             <button
               type="button"
               onClick={() => {
-                onSimulateTopGifter('SultanKI', 500);
+                if (onSimulateReturningViewer) {
+                  onSimulateReturningViewer('Bima');
+                } else {
+                  onSimulateTopGifter('Bima', 0);
+                }
                 onClose();
               }}
-              className="cursor-pointer rounded-lg bg-amber-400 px-2 py-1.5 text-[10px] font-black text-slate-950 transition hover:bg-amber-300"
+              className="cursor-pointer rounded-lg bg-cyan-400 px-2 py-1.5 text-[10px] font-black text-slate-950 transition hover:bg-cyan-300"
             >
-              Test Top Gifter Masuk (+500 koin)
+              Test Sapaan Penonton Kembali
             </button>
           </section>
 
-          {/* Gift Mapping Editor & Simulator */}
-          <section className="flex flex-col gap-1.5 rounded-xl border border-slate-700/60 bg-slate-900/85 p-2">
-            <span className="text-[10px] font-bold text-slate-200">
-              Pemetaan Gift → Jurus
-            </span>
+          {/* Legacy Gift Mapping Editor (collapsed so Tab Live stays chat-only by default) */}
+          <details className="rounded-xl border border-slate-700/50 bg-slate-900/60 p-2">
+            <summary className="cursor-pointer text-[9.5px] font-bold text-slate-400 select-none hover:text-slate-200">
+              Pengaturan Lanjutan (Opsional Legacy)
+            </summary>
+            <div className="mt-2 flex flex-col gap-1.5">
             <div className="flex flex-wrap gap-1">
               {settings.giftMappings.map((rule) => (
                 <button
@@ -941,6 +1227,7 @@ export function ControlDrawer({
                   <input
                     aria-label={`Koin untuk ${rule.label}`}
                     type="number"
+                    inputMode="numeric"
                     min={1}
                     max={99999}
                     value={rule.coins}
@@ -987,6 +1274,7 @@ export function ControlDrawer({
               <input
                 aria-label="Koin gift baru"
                 type="number"
+                inputMode="numeric"
                 min={1}
                 value={newGiftCoins}
                 onChange={(e) => setNewGiftCoins(e.target.value)}
@@ -1000,7 +1288,8 @@ export function ControlDrawer({
                 <Plus className="h-3.5 w-3.5" />
               </button>
             </form>
-          </section>
+            </div>
+          </details>
         </>
       )}
 
@@ -1111,6 +1400,26 @@ export function ControlDrawer({
                 </button>
               ))}
             </div>
+            <div className="flex items-center justify-between gap-2 pt-0.5">
+              <span className="text-[10px] font-bold text-slate-300">
+                Kualitas Adaptif (Hemat CPU)
+              </span>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={settings.adaptiveQuality}
+                onClick={() =>
+                  onUpdateSettings({ adaptiveQuality: !settings.adaptiveQuality })
+                }
+                className={`cursor-pointer rounded-md border px-2 py-0.5 text-[9.5px] font-black transition ${
+                  settings.adaptiveQuality
+                    ? 'border-emerald-300 bg-emerald-400 text-emerald-950'
+                    : 'border-slate-600 bg-slate-800 text-slate-300'
+                }`}
+              >
+                {settings.adaptiveQuality ? 'AKTIF' : 'MATI'}
+              </button>
+            </div>
           </section>
 
           <section className="flex flex-col gap-1.5 rounded-xl border border-slate-700/60 bg-slate-900/85 p-2">
@@ -1143,6 +1452,7 @@ export function ControlDrawer({
               Target Like Goal
               <input
                 type="number"
+                inputMode="numeric"
                 min={10}
                 max={10000}
                 step={10}
@@ -1150,6 +1460,23 @@ export function ControlDrawer({
                 onChange={(e) =>
                   onUpdateSettings({
                     likeGoalTarget: Math.max(10, Math.round(Number(e.target.value) || 100)),
+                  })
+                }
+                className="tabular-nums w-20 rounded-md border border-slate-700 bg-[#05080d] px-2 py-1 text-right text-[10.5px] font-bold text-white outline-none focus:border-amber-300"
+              />
+            </label>
+            <label className="flex items-center justify-between gap-2 text-[10px] font-bold text-slate-300">
+              Target Event Goal (Chat)
+              <input
+                type="number"
+                inputMode="numeric"
+                min={20}
+                max={50000}
+                step={20}
+                value={settings.giftGoalTarget}
+                onChange={(e) =>
+                  onUpdateSettings({
+                    giftGoalTarget: Math.max(20, Math.round(Number(e.target.value) || 200)),
                   })
                 }
                 className="tabular-nums w-20 rounded-md border border-slate-700 bg-[#05080d] px-2 py-1 text-right text-[10.5px] font-bold text-white outline-none focus:border-amber-300"
@@ -1213,7 +1540,7 @@ export function ControlDrawer({
             </div>
             <div className="flex items-center justify-between gap-2 pt-0.5">
               <span className="text-[10px] font-bold text-slate-300">
-                Boss Raid Otomatis (Tiap 3 Ronde)
+                Boss Raid Otomatis (Tiap {settings.bossAutoInterval} Ronde)
               </span>
               <button
                 type="button"
@@ -1231,7 +1558,61 @@ export function ControlDrawer({
                 {settings.autoBossRaid ? 'AKTIF' : 'MATI'}
               </button>
             </div>
+            <div className="flex flex-col gap-1 pt-0.5">
+              <span className="text-[9.5px] font-bold text-slate-400">
+                Interval Boss Otomatis
+              </span>
+              <div className="grid grid-cols-4 gap-1">
+                {BOSS_INTERVAL_OPTIONS.map((iv) => (
+                  <button
+                    key={iv}
+                    type="button"
+                    onClick={() => onUpdateSettings({ bossAutoInterval: iv })}
+                    className={`cursor-pointer rounded-md border py-1 text-[9.5px] font-black transition ${
+                      settings.bossAutoInterval === iv
+                        ? 'border-rose-300 bg-rose-500 text-white'
+                        : 'border-slate-700 bg-slate-800 text-slate-200 hover:border-slate-500'
+                    }`}
+                  >
+                    {iv}R
+                  </button>
+                ))}
+              </div>
+            </div>
+            <div className="flex flex-col gap-1 pt-0.5">
+              <span className="text-[9.5px] font-bold text-slate-400">
+                HP Awal Petarung
+              </span>
+              <div className="grid grid-cols-4 gap-1">
+                {FIGHTER_HP_OPTIONS.map((hpOpt) => (
+                  <button
+                    key={hpOpt}
+                    type="button"
+                    onClick={() => onUpdateSettings({ fighterMaxHp: hpOpt })}
+                    className={`tabular-nums cursor-pointer rounded-md border py-1 text-[9.5px] font-black transition ${
+                      settings.fighterMaxHp === hpOpt
+                        ? 'border-amber-300 bg-amber-400 text-slate-950'
+                        : 'border-slate-700 bg-slate-800 text-slate-200 hover:border-slate-500'
+                    }`}
+                  >
+                    {hpOpt}
+                  </button>
+                ))}
+              </div>
+            </div>
           </section>
+
+          {onClearCache && (
+            <button
+              type="button"
+              data-testid="clear-cache-btn"
+              onClick={onClearCache}
+              className="flex cursor-pointer items-center justify-center gap-1.5 rounded-lg border border-sky-400/50 bg-sky-950/60 px-2 py-1.5 text-[10px] font-extrabold text-sky-200 transition hover:bg-sky-900/70"
+            >
+              <RefreshCw className="h-3.5 w-3.5" />
+              Bersihkan Cache Memori
+            </button>
+          )}
 
           <button
             type="button"

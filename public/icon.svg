@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="KI CLASH ARENA">
+  <defs>
+    <radialGradient id="bgGlow" cx="50%" cy="46%" r="58%">
+      <stop offset="0%" stop-color="#1e293b" />
+      <stop offset="55%" stop-color="#0f172a" />
+      <stop offset="100%" stop-color="#090e14" />
+    </radialGradient>
+    <linearGradient id="goldKi" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#fef08a" />
+      <stop offset="48%" stop-color="#fbbf24" />
+      <stop offset="100%" stop-color="#f97316" />
+    </linearGradient>
+    <linearGradient id="cyanKi" x1="100%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#bae6fd" />
+      <stop offset="55%" stop-color="#38bdf8" />
+      <stop offset="100%" stop-color="#0284c7" />
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" rx="96" fill="url(#bgGlow)" />
+  <circle cx="256" cy="256" r="190" fill="none" stroke="#38bdf8" stroke-opacity="0.22" stroke-width="10" />
+  <circle cx="256" cy="256" r="160" fill="none" stroke="#fbbf24" stroke-opacity="0.35" stroke-width="6" />
+  <!-- Left Gold Ki Burst -->
+  <path d="M108 356 L176 154 L232 238 L142 384 Z" fill="url(#goldKi)" />
+  <!-- Right Cyan Ki Burst -->
+  <path d="M404 356 L336 154 L280 238 L370 384 Z" fill="url(#cyanKi)" />
+  <!-- Center Clash Lightning Bolt -->
+  <path d="M276 88 L194 268 L254 268 L234 424 L328 228 L266 228 Z" fill="#ffffff" stroke="#090e14" stroke-width="10" stroke-linejoin="round" />
+  <path d="M272 108 L208 260 L262 260 L246 402 L314 236 L260 236 Z" fill="url(#goldKi)" />
+  <!-- Bold KI badge -->
+  <rect x="176" y="392" width="160" height="56" rx="16" fill="#090e14" stroke="#fbbf24" stroke-width="5" />
+  <text x="256" y="431" text-anchor="middle" font-family="Arial Black, Segoe UI, system-ui, sans-serif" font-size="34" font-weight="900" letter-spacing="4" fill="#fef08a">KI</text>
+</svg>

@@ -1,10 +1,17 @@
-import { DEFAULT_STUDIO_SETTINGS } from './rules';
-import { GifterEntry, LeaderboardEntry, StudioSettings } from './types';
+import {
+  DEFAULT_STUDIO_SETTINGS,
+  sanitizeBossInterval,
+  sanitizeFighterMaxHp,
+  sanitizeGiftGoalTarget,
+} from './rules';
+import { GifterEntry, LeaderboardEntry, ReturningViewerProfile, StudioSettings } from './types';
 
 const KEYS = {
   leaderboard: 'ki_clash_leaderboard_v2',
   gifters: 'ki_clash_gifters_v2',
   settings: 'ki_clash_settings_v2',
+  viewerPoints: 'ki_clash_viewer_points_v1',
+  returningViewers: 'ki_clash_returning_viewers_v1',
 };
 
 const DEFAULT_LEADERBOARD: LeaderboardEntry[] = [
@@ -86,6 +93,10 @@ export function loadStudioSettings(): StudioSettings {
         typeof parsed.likeGoalTarget === 'number' && parsed.likeGoalTarget >= 10
           ? Math.round(parsed.likeGoalTarget)
           : DEFAULT_STUDIO_SETTINGS.likeGoalTarget,
+      giftGoalTarget:
+        typeof parsed.giftGoalTarget === 'number'
+          ? sanitizeGiftGoalTarget(parsed.giftGoalTarget)
+          : DEFAULT_STUDIO_SETTINGS.giftGoalTarget,
       showChatFeed:
         typeof parsed.showChatFeed === 'boolean'
           ? parsed.showChatFeed
@@ -102,6 +113,22 @@ export function loadStudioSettings(): StudioSettings {
         typeof parsed.autoBossRaid === 'boolean'
           ? parsed.autoBossRaid
           : DEFAULT_STUDIO_SETTINGS.autoBossRaid,
+      bossAutoInterval:
+        typeof parsed.bossAutoInterval === 'number'
+          ? sanitizeBossInterval(parsed.bossAutoInterval)
+          : DEFAULT_STUDIO_SETTINGS.bossAutoInterval,
+      fighterMaxHp:
+        typeof parsed.fighterMaxHp === 'number'
+          ? sanitizeFighterMaxHp(parsed.fighterMaxHp)
+          : DEFAULT_STUDIO_SETTINGS.fighterMaxHp,
+      adaptiveQuality:
+        typeof parsed.adaptiveQuality === 'boolean'
+          ? parsed.adaptiveQuality
+          : DEFAULT_STUDIO_SETTINGS.adaptiveQuality,
+      autoCrowdEnabled:
+        typeof parsed.autoCrowdEnabled === 'boolean'
+          ? parsed.autoCrowdEnabled
+          : DEFAULT_STUDIO_SETTINGS.autoCrowdEnabled,
       defaultP1Name:
         typeof parsed.defaultP1Name === 'string' && parsed.defaultP1Name.trim()
           ? parsed.defaultP1Name.trim().slice(0, 12)
@@ -132,11 +159,78 @@ export function saveStudioSettings(settings: StudioSettings): void {
   }
 }
 
+export function loadViewerPoints(): Record<string, number> {
+  try {
+    const raw = window.localStorage.getItem(KEYS.viewerPoints);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object') return {};
+    const out: Record<string, number> = {};
+    for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+      if (typeof v === 'number' && Number.isFinite(v) && v > 0) {
+        out[k.toLowerCase().slice(0, 12)] = Math.round(v);
+      }
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+export function saveViewerPoints(pointsMap: Record<string, number>): void {
+  try {
+    const entries = Object.entries(pointsMap)
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 80);
+    window.localStorage.setItem(KEYS.viewerPoints, JSON.stringify(Object.fromEntries(entries)));
+  } catch {
+    // Ignore storage restrictions
+  }
+}
+
+export function loadReturningViewers(): Record<string, ReturningViewerProfile> {
+  try {
+    const raw = window.localStorage.getItem(KEYS.returningViewers);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object') return {};
+    const out: Record<string, ReturningViewerProfile> = {};
+    for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+      if (!v || typeof v !== 'object') continue;
+      const rec = v as Partial<ReturningViewerProfile>;
+      if (typeof rec.name !== 'string' || !rec.name.trim()) continue;
+      const key = k.toLowerCase().slice(0, 12);
+      out[key] = {
+        name: rec.name.trim().slice(0, 12),
+        visits: Math.max(1, Math.round(Number(rec.visits) || 1)),
+        lastSeenAt: Math.max(0, Math.round(Number(rec.lastSeenAt) || 0)),
+        totalChats: Math.max(1, Math.round(Number(rec.totalChats) || 1)),
+      };
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+export function saveReturningViewers(map: Record<string, ReturningViewerProfile>): void {
+  try {
+    const entries = Object.entries(map)
+      .sort((a, b) => b[1].lastSeenAt - a[1].lastSeenAt)
+      .slice(0, 150);
+    window.localStorage.setItem(KEYS.returningViewers, JSON.stringify(Object.fromEntries(entries)));
+  } catch {
+    // Ignore storage restrictions
+  }
+}
+
 export function clearAllStudioStorage(): void {
   try {
     window.localStorage.removeItem(KEYS.leaderboard);
     window.localStorage.removeItem(KEYS.gifters);
     window.localStorage.removeItem(KEYS.settings);
+    window.localStorage.removeItem(KEYS.viewerPoints);
+    window.localStorage.removeItem(KEYS.returningViewers);
   } catch {
     // Ignore storage restrictions
   }

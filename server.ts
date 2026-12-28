@@ -8,10 +8,16 @@ import { ControlEvent, TikTokLiveConnection, WebcastEvent } from 'tiktok-live-co
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
+const PROJECT_ROOT = fs.existsSync(path.resolve(__dirname, 'dist', 'index.html')) ||
+  fs.existsSync(path.resolve(__dirname, 'package.json'))
+  ? __dirname
+  : path.resolve(__dirname, '..');
 
 const PORT = Number(process.env.PORT || 3000);
 const EXTERNAL_BRIDGE_PORT = Number(process.env.BRIDGE_PORT || 8081);
-const IS_PROD = process.env.NODE_ENV === 'production';
+const IS_PROD = process.env.NODE_ENV === 'production' || process.argv.includes('--prod');
+const STARTED_AT = Date.now();
+const MAX_RECONNECT_ATTEMPTS = 5;
 
 type ConnectionStatus = 'disconnected' | 'connecting' | 'connected' | 'error';
 
@@ -22,6 +28,7 @@ interface TikTokSessionState {
   viewerCount: number;
   error: string | null;
   lastEventAt: number | null;
+  reconnectAttempt?: number;
 }
 
 const sessionState: TikTokSessionState = {
@@ -31,11 +38,60 @@ const sessionState: TikTokSessionState = {
   viewerCount: 0,
   error: null,
   lastEventAt: null,
+  reconnectAttempt: 0,
 };
 
 let activeConnection: TikTokLiveConnection | null = null;
+let manualDisconnect = false;
+let reconnectTimer: NodeJS.Timeout | null = null;
+let reconnectAttempt = 0;
+let lastViewerBroadcastAt = 0;
+let bridgePortActive: number | null = null;
 const activeClients = new Set<WebSocket>();
 const giftStreakMap = new Map<string, number>();
+const recentChatIds = new Set<string>();
+
+function clearReconnectTimer(): void {
+  if (reconnectTimer) {
+    clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+  }
+}
+
+function scheduleReconnect(handle: string): void {
+  if (manualDisconnect || !handle) return;
+  if (reconnectAttempt >= MAX_RECONNECT_ATTEMPTS) {
+    sessionState.status = 'error';
+    sessionState.error = `Koneksi @${handle} terputus. Pastikan live aktif lalu klik Hubungkan ulang.`;
+    broadcastStatus();
+    return;
+  }
+  clearReconnectTimer();
+  reconnectAttempt += 1;
+  const delayMs = Math.min(20000, 3000 * Math.pow(1.75, reconnectAttempt - 1));
+  sessionState.status = 'connecting';
+  sessionState.reconnectAttempt = reconnectAttempt;
+  sessionState.error = `Menyambung ulang ke @${handle} (${reconnectAttempt}/${MAX_RECONNECT_ATTEMPTS})...`;
+  broadcastStatus();
+  reconnectTimer = setTimeout(() => {
+    reconnectTimer = null;
+    if (manualDisconnect) return;
+    void connectTikTok(handle, true).catch(() => {
+      scheduleReconnect(handle);
+    });
+  }, delayMs);
+}
+
+function rememberChatId(msgId: string): boolean {
+  if (!msgId) return true;
+  if (recentChatIds.has(msgId)) return false;
+  recentChatIds.add(msgId);
+  if (recentChatIds.size > 300) {
+    const oldest = recentChatIds.values().next().value;
+    if (oldest) recentChatIds.delete(oldest);
+  }
+  return true;
+}
 
 function broadcastEvent(payload: Record<string, unknown>): void {
   sessionState.lastEventAt = Date.now();
@@ -65,7 +121,12 @@ function pickUserName(user?: { nickname?: string; uniqueId?: string }): string {
   return String(raw).replace(/[\r\n\t]+/g, ' ').trim().slice(0, 12) || 'Penonton';
 }
 
-async function disconnectTikTok(): Promise<void> {
+async function disconnectTikTok(isManual = true): Promise<void> {
+  if (isManual) {
+    manualDisconnect = true;
+    reconnectAttempt = 0;
+    clearReconnectTimer();
+  }
   if (activeConnection) {
     try {
       await activeConnection.disconnect();
@@ -78,10 +139,14 @@ async function disconnectTikTok(): Promise<void> {
   sessionState.status = 'disconnected';
   sessionState.roomId = null;
   sessionState.viewerCount = 0;
+  sessionState.reconnectAttempt = reconnectAttempt;
+  if (isManual) {
+    sessionState.error = null;
+  }
   broadcastStatus();
 }
 
-async function connectTikTok(rawHandle: string): Promise<TikTokSessionState> {
+async function connectTikTok(rawHandle: string, isReconnect = false): Promise<TikTokSessionState> {
   const handle = String(rawHandle || '')
     .trim()
     .replace(/^@+/, '')
@@ -92,15 +157,24 @@ async function connectTikTok(rawHandle: string): Promise<TikTokSessionState> {
     throw new Error('Username TikTok tidak valid');
   }
 
-  await disconnectTikTok();
+  manualDisconnect = false;
+  if (!isReconnect) {
+    reconnectAttempt = 0;
+    clearReconnectTimer();
+  }
+
+  await disconnectTikTok(false);
 
   sessionState.status = 'connecting';
   sessionState.uniqueId = handle;
-  sessionState.error = null;
+  sessionState.reconnectAttempt = reconnectAttempt;
+  sessionState.error = isReconnect
+    ? `Menyambung ulang ke @${handle} (${reconnectAttempt}/${MAX_RECONNECT_ATTEMPTS})...`
+    : null;
   broadcastStatus();
 
   const conn = new TikTokLiveConnection(handle, {
-    enableExtendedGiftInfo: true,
+    enableExtendedGiftInfo: false,
     processInitialData: false,
     fetchRoomInfoOnConnect: true,
   });
@@ -108,16 +182,24 @@ async function connectTikTok(rawHandle: string): Promise<TikTokSessionState> {
 
   conn.on(ControlEvent.CONNECTED, (state) => {
     if (activeConnection !== conn) return;
+    reconnectAttempt = 0;
+    clearReconnectTimer();
     sessionState.status = 'connected';
     sessionState.roomId = state.roomId || null;
+    sessionState.reconnectAttempt = 0;
     sessionState.error = null;
     broadcastStatus();
   });
 
   conn.on(ControlEvent.DISCONNECTED, () => {
     if (activeConnection !== conn) return;
-    sessionState.status = 'disconnected';
+    activeConnection = null;
     sessionState.roomId = null;
+    if (!manualDisconnect) {
+      scheduleReconnect(handle);
+      return;
+    }
+    sessionState.status = 'disconnected';
     broadcastStatus();
   });
 
@@ -125,7 +207,7 @@ async function connectTikTok(rawHandle: string): Promise<TikTokSessionState> {
     if (activeConnection !== conn) return;
     const msg = err instanceof Error ? err.message : String(err?.info || err?.message || 'Koneksi TikTok terputus');
     sessionState.error = msg;
-    if (sessionState.status === 'connecting') {
+    if (sessionState.status === 'connecting' && !isReconnect) {
       sessionState.status = 'error';
     }
     broadcastStatus();
@@ -134,17 +216,32 @@ async function connectTikTok(rawHandle: string): Promise<TikTokSessionState> {
   conn.on(WebcastEvent.ROOM_USER, (data) => {
     if (activeConnection !== conn) return;
     const msg = data as unknown as { viewerCount?: number; total?: number };
-    sessionState.viewerCount = Number(msg?.viewerCount ?? msg?.total ?? 0);
+    const nextCount = Number(msg?.viewerCount ?? msg?.total ?? 0);
+    const prevCount = sessionState.viewerCount;
+    sessionState.viewerCount = Number.isFinite(nextCount) ? nextCount : prevCount;
+    const now = Date.now();
+    if (sessionState.viewerCount !== prevCount && (prevCount === 0 || now - lastViewerBroadcastAt >= 2500)) {
+      lastViewerBroadcastAt = now;
+      broadcastStatus();
+    }
   });
 
   conn.on(WebcastEvent.CHAT, (data) => {
     if (activeConnection !== conn) return;
     const msg = data as unknown as {
+      msgId?: string | number;
       comment?: string;
       content?: string;
+      message?: string;
       user?: { nickname?: string; uniqueId?: string };
     };
-    const text = String(msg?.comment ?? msg?.content ?? '').trim();
+    if (msg?.msgId !== undefined && msg?.msgId !== null && !rememberChatId(String(msg.msgId))) {
+      return;
+    }
+    const text = String(msg?.comment ?? msg?.content ?? msg?.message ?? '')
+      .replace(/[\u200B-\u200D\uFEFF\u2060\r\n\t]+/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
     if (!text) return;
     broadcastEvent({
       type: 'chat',
@@ -153,83 +250,87 @@ async function connectTikTok(rawHandle: string): Promise<TikTokSessionState> {
     });
   });
 
-  conn.on(WebcastEvent.MEMBER, (data) => {
-    if (activeConnection !== conn) return;
-    const msg = data as unknown as { user?: { nickname?: string; uniqueId?: string } };
-    broadcastEvent({
-      type: 'join',
-      user: pickUserName(msg?.user),
-    });
-  });
+  const allowNonChat = process.env.ALLOW_NON_CHAT_EVENTS === '1';
 
-  conn.on(WebcastEvent.LIKE, (data) => {
-    if (activeConnection !== conn) return;
-    const msg = data as unknown as {
-      likeCount?: number;
-      count?: number;
-      user?: { nickname?: string; uniqueId?: string };
-    };
-    const count = Math.max(1, Number(msg?.likeCount ?? msg?.count ?? 1));
-    broadcastEvent({
-      type: 'like',
-      user: pickUserName(msg?.user),
-      count,
-    });
-  });
-
-  conn.on(WebcastEvent.FOLLOW, (data) => {
-    if (activeConnection !== conn) return;
-    const msg = data as unknown as { user?: { nickname?: string; uniqueId?: string } };
-    broadcastEvent({
-      type: 'join',
-      user: pickUserName(msg?.user),
-    });
-  });
-
-  conn.on(WebcastEvent.GIFT, (data) => {
-    if (activeConnection !== conn) return;
-    const msg = data as unknown as {
-      user?: { nickname?: string; uniqueId?: string };
-      giftId?: number | string;
-      groupId?: number | string;
-      repeatCount?: number;
-      repeatEnd?: number | boolean;
-      giftDetails?: { giftName?: string; diamondCount?: number };
-      extendedGiftInfo?: { name?: string; diamond_count?: number };
-      gift?: { name?: string; diamondCount?: number };
-    };
-    const user = pickUserName(msg?.user);
-    const giftName = String(
-      msg?.giftDetails?.giftName ||
-        msg?.extendedGiftInfo?.name ||
-        msg?.gift?.name ||
-        `gift_${msg?.giftId || 'rose'}`,
-    )
-      .trim()
-      .toLowerCase();
-    const diamondPerUnit = Math.max(
-      1,
-      Number(msg?.giftDetails?.diamondCount ?? msg?.extendedGiftInfo?.diamond_count ?? msg?.gift?.diamondCount ?? 1),
-    );
-    const repeatCount = Math.max(1, Number(msg?.repeatCount || 1));
-    const groupKey = `${user}:${msg?.giftId || giftName}:${msg?.groupId || 'g'}`;
-    const prevCount = giftStreakMap.get(groupKey) || 0;
-    const delta = Math.max(0, repeatCount - prevCount);
-    if (msg?.repeatEnd) {
-      giftStreakMap.delete(groupKey);
-    } else {
-      giftStreakMap.set(groupKey, repeatCount);
-    }
-
-    if (delta > 0) {
+  if (allowNonChat) {
+    conn.on(WebcastEvent.MEMBER, (data) => {
+      if (activeConnection !== conn) return;
+      const msg = data as unknown as { user?: { nickname?: string; uniqueId?: string } };
       broadcastEvent({
-        type: 'gift',
-        user,
-        gift: giftName,
-        coins: diamondPerUnit * delta,
+        type: 'join',
+        user: pickUserName(msg?.user),
       });
-    }
-  });
+    });
+
+    conn.on(WebcastEvent.LIKE, (data) => {
+      if (activeConnection !== conn) return;
+      const msg = data as unknown as {
+        likeCount?: number;
+        count?: number;
+        user?: { nickname?: string; uniqueId?: string };
+      };
+      const count = Math.max(1, Number(msg?.likeCount ?? msg?.count ?? 1));
+      broadcastEvent({
+        type: 'like',
+        user: pickUserName(msg?.user),
+        count,
+      });
+    });
+
+    conn.on(WebcastEvent.FOLLOW, (data) => {
+      if (activeConnection !== conn) return;
+      const msg = data as unknown as { user?: { nickname?: string; uniqueId?: string } };
+      broadcastEvent({
+        type: 'join',
+        user: pickUserName(msg?.user),
+      });
+    });
+
+    conn.on(WebcastEvent.GIFT, (data) => {
+      if (activeConnection !== conn) return;
+      const msg = data as unknown as {
+        user?: { nickname?: string; uniqueId?: string };
+        giftId?: number | string;
+        groupId?: number | string;
+        repeatCount?: number;
+        repeatEnd?: number | boolean;
+        giftDetails?: { giftName?: string; diamondCount?: number };
+        extendedGiftInfo?: { name?: string; diamond_count?: number };
+        gift?: { name?: string; diamondCount?: number };
+      };
+      const user = pickUserName(msg?.user);
+      const giftName = String(
+        msg?.giftDetails?.giftName ||
+          msg?.extendedGiftInfo?.name ||
+          msg?.gift?.name ||
+          `gift_${msg?.giftId || 'rose'}`,
+      )
+        .trim()
+        .toLowerCase();
+      const diamondPerUnit = Math.max(
+        1,
+        Number(msg?.giftDetails?.diamondCount ?? msg?.extendedGiftInfo?.diamond_count ?? msg?.gift?.diamondCount ?? 1),
+      );
+      const repeatCount = Math.max(1, Number(msg?.repeatCount || 1));
+      const groupKey = `${user}:${msg?.giftId || giftName}:${msg?.groupId || 'g'}`;
+      const prevCount = giftStreakMap.get(groupKey) || 0;
+      const delta = Math.max(0, repeatCount - prevCount);
+      if (msg?.repeatEnd) {
+        giftStreakMap.delete(groupKey);
+      } else {
+        giftStreakMap.set(groupKey, repeatCount);
+      }
+
+      if (delta > 0) {
+        broadcastEvent({
+          type: 'gift',
+          user,
+          gift: giftName,
+          coins: diamondPerUnit * delta,
+        });
+      }
+    });
+  }
 
   try {
     const state = await conn.connect();
@@ -271,8 +372,12 @@ async function startServer(): Promise<void> {
   app.get('/api/health', (_req, res) => {
     res.json({
       ok: true,
+      mode: IS_PROD ? 'production' : 'development',
       platform: process.platform,
       node: process.version,
+      port: PORT,
+      bridgePort: bridgePortActive,
+      uptimeSec: Math.round((Date.now() - STARTED_AT) / 1000),
       tiktok: sessionState,
       connectedClients: activeClients.size,
     });
@@ -315,7 +420,7 @@ async function startServer(): Promise<void> {
   });
 
   if (!IS_PROD) {
-    const spritesDir = path.resolve(__dirname, 'src', 'assets', 'sprites');
+    const spritesDir = path.resolve(PROJECT_ROOT, 'src', 'assets', 'sprites');
     app.get('/src/assets/sprites/:file', (req, res, next) => {
       const safeName = path.basename(String(req.params.file || ''));
       if (!safeName.endsWith('.webp')) {
@@ -339,16 +444,28 @@ async function startServer(): Promise<void> {
     });
     app.use(vite.middlewares);
   } else {
-    const distDir = path.resolve(__dirname, 'dist');
+    const distDir = path.resolve(PROJECT_ROOT, 'dist');
     if (fs.existsSync(distDir)) {
       app.use(
         express.static(distDir, {
           setHeaders(res, filePath) {
-            if (filePath.endsWith('index.html')) {
+            const base = path.basename(filePath);
+            if (
+              base === 'index.html' ||
+              base === 'sw.js' ||
+              base === 'registerSW.js' ||
+              base === 'manifest.webmanifest'
+            ) {
               res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
             } else if (filePath.includes(`${path.sep}assets${path.sep}`) && !filePath.includes(`${path.sep}src${path.sep}assets${path.sep}`)) {
               res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
-            } else if (filePath.endsWith('.webp') || filePath.endsWith('.png') || filePath.endsWith('.jpg')) {
+            } else if (
+              filePath.endsWith('.webp') ||
+              filePath.endsWith('.png') ||
+              filePath.endsWith('.jpg') ||
+              filePath.endsWith('.ico') ||
+              filePath.endsWith('.svg')
+            ) {
               res.setHeader('Cache-Control', 'public, max-age=86400');
             }
           },
@@ -402,8 +519,18 @@ async function startServer(): Promise<void> {
     });
   });
 
+  server.on('error', (err: NodeJS.ErrnoException) => {
+    if (err.code === 'EADDRINUSE') {
+      console.error(`[ERROR] Port ${PORT} sedang dipakai aplikasi lain.`);
+      console.error('Tutup jendela KI CLASH ARENA sebelumnya (atau restart PC), lalu jalankan ulang.');
+      process.exit(1);
+    }
+    console.error('Server error:', err);
+    process.exit(1);
+  });
+
   server.listen(PORT, '0.0.0.0', () => {
-    console.log(`KI CLASH ARENA server running at http://localhost:${PORT}`);
+    console.log(`KI CLASH ARENA server (${IS_PROD ? 'production' : 'dev'}) running at http://localhost:${PORT}`);
     console.log(`TikTok Live Studio Browser Source URL: http://localhost:${PORT}/?live=1`);
   });
 
@@ -411,6 +538,10 @@ async function startServer(): Promise<void> {
   if (EXTERNAL_BRIDGE_PORT > 0 && EXTERNAL_BRIDGE_PORT !== PORT) {
     try {
       const bridgeWss = new WebSocketServer({ host: '0.0.0.0', port: EXTERNAL_BRIDGE_PORT });
+      bridgeWss.on('listening', () => {
+        bridgePortActive = EXTERNAL_BRIDGE_PORT;
+        console.log(`External WS Bridge ready at ws://localhost:${EXTERNAL_BRIDGE_PORT}`);
+      });
       bridgeWss.on('connection', (socket) => {
         activeClients.add(socket);
         socket.on('message', (raw) => {
@@ -428,12 +559,23 @@ async function startServer(): Promise<void> {
         });
       });
       bridgeWss.on('error', () => {
+        bridgePortActive = null;
         // Ignore if port 8081 is already used by TikFinity or another local bridge
       });
     } catch {
+      bridgePortActive = null;
       // Safe fallback
     }
   }
+
+  const shutdown = async () => {
+    await disconnectTikTok(true);
+    wss.close();
+    server.close(() => process.exit(0));
+    setTimeout(() => process.exit(0), 2000).unref();
+  };
+  process.on('SIGINT', () => void shutdown());
+  process.on('SIGTERM', () => void shutdown());
 }
 
 startServer().catch((err) => {

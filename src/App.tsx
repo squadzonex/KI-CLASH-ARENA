@@ -4,24 +4,28 @@
  */
 
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { Crown, Flame, Heart, Settings, Volume2, VolumeX } from 'lucide-react';
+import { Crown, Flame, Heart, MessageSquare, Settings, Sparkles, Trophy, Volume2, VolumeX } from 'lucide-react';
 import {
   ControlDrawer,
   TikTokConnectionState,
   WsConnectionState,
 } from './components/ControlDrawer';
+import { PWAInstallButton } from './components/PWAInstallButton';
 import { KiClashEngine } from './game/engine';
 import {
+  ALL_ARENA_THEMES,
   ARENA_META,
   BOSS_PHASE_META,
   DEFAULT_STUDIO_SETTINGS,
+  ROUND_MODIFIER_META,
   STYLE_DISPLAY_NAMES,
   colorForName,
+  formatTournamentRoundLabel,
   isValidWsUrl,
   parseLiveStudioParams,
 } from './game/rules';
 import { getCutinSpriteUrl } from './game/sprites';
-import { HudSnapshot, StudioSettings } from './game/types';
+import { ArenaEventType, HudSnapshot, StudioSettings, TournamentSize } from './game/types';
 
 function getDefaultWsUrl(): string {
   if (typeof window === 'undefined') return 'ws://localhost:3000/ws';
@@ -46,13 +50,17 @@ const INITIAL_HUD: HudSnapshot = {
     { name: 'Nia', wins: 1 },
   ],
   topGifters: [],
+  topSupporters: [],
   notifs: [],
   chatLogs: [],
   spotlight: null,
   commanderWelcome: null,
+  returningBanner: null,
+  tournament: null,
   transformCutin: null,
   votes: { p1: 0, p2: 0 },
   likeGoal: { current: 0, target: 100, combosTriggered: 0 },
+  giftGoal: { current: 0, target: 200, milestonesTriggered: 0 },
   chatHype: { current: 0, target: 8, burstsTriggered: 0 },
   beamActive: false,
   beamPhase: 'none',
@@ -66,6 +74,8 @@ const INITIAL_HUD: HudSnapshot = {
   p2Style: 'emerald',
   p1Hp: 1000,
   p2Hp: 1000,
+  p1MaxHp: 1000,
+  p2MaxHp: 1000,
   p1Rage: 0,
   p2Rage: 0,
   p1Super: false,
@@ -76,6 +86,19 @@ const INITIAL_HUD: HudSnapshot = {
   p2Wins: 3,
   arenaTheme: 'canyon',
   floorDamage: 0,
+  roundsToNextBoss: 3,
+  roundModifier: 'normal',
+  championBounty: {
+    side: 'p2',
+    name: 'Freya',
+    wins: 3,
+    bountyPoints: 15,
+    tierLabel: 'RAJA ARENA',
+  },
+  arenaEvent: null,
+  koFinisherActive: false,
+  autoCrowdIdleActive: false,
+  roundRecap: null,
   winnerText: null,
   bossRaid: null,
 };
@@ -85,6 +108,9 @@ export default function App() {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const engineRef = useRef<KiClashEngine | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
+  const wsReconnectTimerRef = useRef<number | null>(null);
+  const wsManualCloseRef = useRef(false);
+  const wsReconnectAttemptRef = useRef(0);
 
   const [hud, setHud] = useState<HudSnapshot>(INITIAL_HUD);
   const [settings, setSettings] = useState<StudioSettings>(DEFAULT_STUDIO_SETTINGS);
@@ -102,21 +128,33 @@ export default function App() {
     error: null,
   });
 
+  const clearWsReconnect = useCallback(() => {
+    if (wsReconnectTimerRef.current !== null) {
+      window.clearTimeout(wsReconnectTimerRef.current);
+      wsReconnectTimerRef.current = null;
+    }
+  }, []);
+
   const connectWebSocket = useCallback((targetUrl: string) => {
     const clean = targetUrl.trim();
     if (!isValidWsUrl(clean)) {
       setWsStatus('offline');
       return;
     }
+    wsManualCloseRef.current = false;
+    clearWsReconnect();
     if (wsRef.current) {
-      wsRef.current.close();
+      const prev = wsRef.current;
       wsRef.current = null;
+      prev.onclose = null;
+      prev.close();
     }
     try {
       setWsStatus('connecting');
       const socket = new WebSocket(clean);
       wsRef.current = socket;
       socket.onopen = () => {
+        wsReconnectAttemptRef.current = 0;
         setWsStatus('online');
       };
       socket.onmessage = (evt) => {
@@ -140,13 +178,27 @@ export default function App() {
         setWsStatus('offline');
       };
       socket.onclose = () => {
-        wsRef.current = null;
+        if (wsRef.current === socket) {
+          wsRef.current = null;
+        }
         setWsStatus('offline');
+        if (!wsManualCloseRef.current) {
+          const attempt = wsReconnectAttemptRef.current;
+          const delayMs = Math.min(8000, 2000 * Math.pow(1.5, attempt));
+          wsReconnectAttemptRef.current = Math.min(10, attempt + 1);
+          clearWsReconnect();
+          wsReconnectTimerRef.current = window.setTimeout(() => {
+            wsReconnectTimerRef.current = null;
+            if (!wsManualCloseRef.current) {
+              connectWebSocket(clean);
+            }
+          }, delayMs);
+        }
       };
     } catch {
       setWsStatus('offline');
     }
-  }, []);
+  }, [clearWsReconnect]);
 
   const handleTiktokHandleChange = useCallback((val: string) => {
     setTiktokHandle(val);
@@ -214,13 +266,16 @@ export default function App() {
       (wsRef.current.readyState === WebSocket.OPEN ||
         wsRef.current.readyState === WebSocket.CONNECTING)
     ) {
+      wsManualCloseRef.current = true;
+      clearWsReconnect();
       wsRef.current.close();
       wsRef.current = null;
       setWsStatus('offline');
       return;
     }
+    wsReconnectAttemptRef.current = 0;
     connectWebSocket(wsUrl);
-  }, [connectWebSocket, wsUrl]);
+  }, [clearWsReconnect, connectWebSocket, wsUrl]);
 
   // Mount Canvas & Simulation Engine once (zero React reconciliation in frame loop)
   useEffect(() => {
@@ -269,6 +324,21 @@ export default function App() {
     observer?.observe(stage);
     window.addEventListener('resize', applySize);
 
+    let orientTimer: number | null = null;
+    const handleOrientation = () => {
+      if (orientTimer !== null) window.clearTimeout(orientTimer);
+      orientTimer = window.setTimeout(() => {
+        orientTimer = null;
+        applySize();
+      }, 180);
+    };
+    window.addEventListener('orientationchange', handleOrientation);
+
+    const handleVisibility = () => {
+      engine.setBackgroundPaused(document.hidden);
+    };
+    document.addEventListener('visibilitychange', handleVisibility);
+
     document.body.dataset.state = 'playing';
     engine.start();
 
@@ -313,14 +383,22 @@ export default function App() {
     return () => {
       observer?.disconnect();
       window.removeEventListener('resize', applySize);
+      window.removeEventListener('orientationchange', handleOrientation);
+      document.removeEventListener('visibilitychange', handleVisibility);
+      if (orientTimer !== null) window.clearTimeout(orientTimer);
       engine.destroy();
       engineRef.current = null;
       if (wsRef.current) {
+        wsManualCloseRef.current = true;
+        clearWsReconnect();
         wsRef.current.close();
         wsRef.current = null;
+      } else {
+        wsManualCloseRef.current = true;
+        clearWsReconnect();
       }
     };
-  }, [connectTiktok, connectWebSocket]);
+  }, [clearWsReconnect, connectTiktok, connectWebSocket]);
 
   useEffect(() => {
     document.body.classList.toggle('live-mode', liveMode);
@@ -379,6 +457,10 @@ export default function App() {
     100,
     Math.round((hud.likeGoal.current / Math.max(1, hud.likeGoal.target)) * 100),
   );
+  const giftPct = Math.min(
+    100,
+    Math.round((hud.giftGoal.current / Math.max(1, hud.giftGoal.target)) * 100),
+  );
   const hypePct = Math.min(
     100,
     Math.round((hud.chatHype.current / Math.max(1, hud.chatHype.target)) * 100),
@@ -386,7 +468,7 @@ export default function App() {
 
   if (bootError) {
     return (
-      <main className="flex h-screen w-screen flex-col items-center justify-center bg-[#090e14] p-6 text-center text-slate-100">
+      <main className="flex h-dvh w-screen flex-col items-center justify-center bg-[#090e14] p-6 text-center text-slate-100">
         <div className="max-w-sm rounded-2xl border border-rose-500/40 bg-[#111827] p-6 shadow-2xl">
           <h1 className="font-anime text-xl font-black tracking-wide text-amber-300">
             KI CLASH ARENA
@@ -406,8 +488,8 @@ export default function App() {
 
   return (
     <main
-      className={`relative flex h-screen w-screen items-center justify-center overflow-hidden ${
-        liveMode ? 'p-0' : 'p-2.5'
+      className={`relative flex h-dvh w-screen items-center justify-center overflow-hidden ${
+        liveMode ? 'p-0' : 'p-0 sm:p-2.5'
       } ${
         isTransparent
           ? 'bg-transparent'
@@ -418,13 +500,24 @@ export default function App() {
               : ''
       }`}
     >
+      {/* Friendly portrait-mode prompt only on short landscape phone screens */}
+      <div className="pointer-events-auto fixed inset-0 z-50 hidden flex-col items-center justify-center gap-2 bg-[#090e14]/96 p-6 text-center [@media(max-height:480px)_and_(orientation:landscape)]:flex">
+        <div className="h-10 w-6 rounded-md border-2 border-amber-300" />
+        <h2 className="font-anime text-base font-black tracking-wide text-amber-300">
+          PUTAR HP KE POSISI VERTIKAL
+        </h2>
+        <p className="max-w-xs text-[11px] font-semibold text-slate-300">
+          Arena dirancang dalam rasio 9:16 agar pertarungan dan HUD terbaca jelas di layar HP.
+        </p>
+      </div>
+
       {/* Subtle hover-only control button when in full-bleed TikTok Live Mode */}
       {liveMode && (
         <button
           type="button"
           onClick={handleToggleLiveMode}
           aria-label="Keluar dari Mode Live"
-          className="fixed top-2.5 right-2.5 z-50 flex cursor-pointer items-center gap-1.5 rounded-lg border border-amber-300/60 bg-[#0a121a]/85 px-3 py-1.5 text-[11px] font-extrabold text-amber-300 opacity-20 transition-opacity hover:opacity-100"
+          className="fixed top-[max(0.625rem,env(safe-area-inset-top))] right-[max(0.625rem,env(safe-area-inset-right))] z-50 flex cursor-pointer items-center gap-1.5 rounded-lg border border-amber-300/60 bg-[#0a121a]/85 px-3 py-1.5 text-[11px] font-extrabold text-amber-300 opacity-35 transition-opacity hover:opacity-100 active:opacity-100"
         >
           <Settings className="h-3.5 w-3.5" />
           Kontrol
@@ -443,10 +536,10 @@ export default function App() {
               : 'bg-[#132541]'
         } ${
           liveMode
-            ? 'h-screen max-w-full rounded-none border-0 shadow-none'
+            ? 'h-dvh max-w-full rounded-none border-0 shadow-none'
             : isTransparent
-              ? 'h-[min(96vh,880px)] max-w-full rounded-[24px] border-2 border-dashed border-slate-400/60 shadow-none'
-              : 'h-[min(96vh,880px)] max-w-full rounded-[24px] border-4 border-[#0a0f16] shadow-[0_24px_72px_rgba(0,0,0,0.86)]'
+              ? 'h-dvh sm:h-[min(96dvh,880px)] max-w-full rounded-none sm:rounded-[24px] border-0 sm:border-2 sm:border-dashed border-slate-400/60 shadow-none'
+              : 'h-dvh sm:h-[min(96dvh,880px)] max-w-full rounded-none sm:rounded-[24px] border-0 sm:border-4 border-[#0a0f16] shadow-none sm:shadow-[0_24px_72px_rgba(0,0,0,0.86)]'
         }`}
         style={{ aspectRatio: '9 / 16' }}
       >
@@ -454,24 +547,44 @@ export default function App() {
           ref={canvasRef}
           data-testid="arena-canvas"
           onPointerDown={handleCanvasPointerDown}
+          onTouchEnd={handleCanvasPointerDown}
           className="block h-full w-full touch-none"
         />
 
         {/* Top HUD (No backdrop-blur over live Canvas2D for smooth GPU compositing) */}
-        <div className="pointer-events-none absolute top-0 right-0 left-0 z-20 flex flex-col gap-1.5 p-2.5">
+        <div className="pointer-events-none absolute top-0 right-0 left-0 z-20 flex flex-col gap-1.5 px-2.5 pt-[max(0.625rem,env(safe-area-inset-top))] pb-1">
           <div className="flex items-center justify-between gap-2">
             <div className="flex min-w-0 items-center gap-1.5 rounded-lg bg-[#09111a]/84 px-2.5 py-1 text-[10px] font-black tracking-wider text-white">
               <span
                 aria-hidden="true"
                 className="h-2 w-2 shrink-0 rounded-full bg-red-500 shadow-[0_0_8px_rgba(239,68,68,0.85)]"
               />
-              <span className="truncate">
-                KI CLASH · <span className="text-amber-300">{ARENA_META[hud.arenaTheme].name}</span>
+              <span className="min-w-0 truncate">
+                <span className="hidden sm:inline">KI CLASH · </span>
+                <span className="text-amber-300">{ARENA_META[hud.arenaTheme].name}</span>
               </span>
+              {hud.roundsToNextBoss !== null && !hud.bossRaid?.active && (
+                <span data-testid="boss-countdown" className="shrink-0 text-[9px] text-rose-300">
+                  · BOSS {hud.roundsToNextBoss}R
+                </span>
+              )}
+              {hud.roundModifier !== 'normal' && !hud.bossRaid?.active && (
+                <span
+                  data-testid="round-modifier-badge"
+                  style={{
+                    backgroundColor: ROUND_MODIFIER_META[hud.roundModifier].badgeBg,
+                    color: ROUND_MODIFIER_META[hud.roundModifier].badgeText,
+                  }}
+                  className="shrink-0 rounded px-1.5 py-0.2 text-[8px] font-black tracking-wide"
+                >
+                  {ROUND_MODIFIER_META[hud.roundModifier].shortTag}
+                </span>
+              )}
             </div>
 
             {!liveMode && (
               <div className="pointer-events-auto flex items-center gap-1.5">
+                <PWAInstallButton compact />
                 <button
                   type="button"
                   onClick={handleToggleMute}
@@ -492,6 +605,25 @@ export default function App() {
               </div>
             )}
           </div>
+
+          {hud.tournament && (
+            <div className="flex items-center justify-start">
+              <div
+                data-testid="tournament-badge"
+                className="flex items-center gap-1 rounded-md border border-amber-400/60 bg-[#09111a]/90 px-2 py-0.5 text-[8.5px] font-black tracking-wide text-amber-300 shadow"
+              >
+                <Trophy className="h-2.5 w-2.5 shrink-0 text-amber-300" />
+                {hud.tournament.champion ? (
+                  <span>JUARA: {hud.tournament.champion.toUpperCase()}!</span>
+                ) : (
+                  <span>
+                    {formatTournamentRoundLabel(hud.tournament.round, hud.tournament.maxRounds)} ·{' '}
+                    {hud.tournament.matchIndex + 1}/{hud.tournament.matches.length}
+                  </span>
+                )}
+              </div>
+            </div>
+          )}
 
           {/* Floating Event Notification Feed */}
           <div aria-live="polite" className="flex min-h-[18px] flex-col items-center gap-1">
@@ -567,7 +699,7 @@ export default function App() {
                   <div className="h-1.5 flex-1 overflow-hidden rounded bg-slate-800">
                     <div
                       className={`h-full transition-[width] duration-150 ${hud.p1Hp <= 0 ? 'bg-slate-600' : 'bg-emerald-400'}`}
-                      style={{ width: `${Math.max(0, Math.min(100, (hud.p1Hp / 1000) * 100))}%` }}
+                      style={{ width: `${Math.max(0, Math.min(100, (hud.p1Hp / Math.max(1, hud.p1MaxHp)) * 100))}%` }}
                     />
                   </div>
                   <span className={`tabular-nums ${hud.p1Hp <= 0 ? 'text-rose-400' : 'text-emerald-300'}`}>
@@ -579,7 +711,7 @@ export default function App() {
                   <div className="h-1.5 flex-1 overflow-hidden rounded bg-slate-800">
                     <div
                       className={`h-full transition-[width] duration-150 ${hud.p2Hp <= 0 ? 'bg-slate-600' : 'bg-emerald-400'}`}
-                      style={{ width: `${Math.max(0, Math.min(100, (hud.p2Hp / 1000) * 100))}%` }}
+                      style={{ width: `${Math.max(0, Math.min(100, (hud.p2Hp / Math.max(1, hud.p2MaxHp)) * 100))}%` }}
                     />
                   </div>
                   <span className={`tabular-nums ${hud.p2Hp <= 0 ? 'text-rose-400' : 'text-emerald-300'}`}>
@@ -620,6 +752,37 @@ export default function App() {
               </span>
             </div>
           )}
+
+          {/* Slim Non-Blocking Arena Event OR Champion Bounty Chip */}
+          {hud.arenaEvent ? (
+            <div className="flex justify-center">
+              <div
+                data-testid="arena-event-banner"
+                style={{ borderColor: hud.arenaEvent.accentColor }}
+                className="flex items-center gap-2 rounded-lg border bg-[#09111a]/90 px-2.5 py-0.5 text-[9px] font-black shadow-md"
+              >
+                <span style={{ color: hud.arenaEvent.accentColor }}>
+                  {hud.arenaEvent.label}
+                </span>
+                <span className="tabular-nums text-white">{hud.arenaEvent.remaining}s</span>
+              </div>
+            </div>
+          ) : hud.championBounty && !hud.bossRaid?.active ? (
+            <div className="flex justify-center">
+              <div
+                data-testid="champion-bounty-badge"
+                className="flex items-center gap-1.5 rounded-lg border border-amber-400/50 bg-[#09111a]/86 px-2.5 py-0.5 text-[8.5px] font-black text-amber-200"
+              >
+                <Crown className="h-2.5 w-2.5 shrink-0 text-amber-300" />
+                <span className="truncate">
+                  BOUNTY {hud.championBounty.name} ({hud.championBounty.wins}W)
+                </span>
+                <span className="tabular-nums shrink-0 text-amber-300">
+                  +{hud.championBounty.bountyPoints} PTS
+                </span>
+              </div>
+            </div>
+          ) : null}
         </div>
 
         {/* Left Perimeter: Top Raiders (in Boss Raid) OR Top Winners & Top Gifters */}
@@ -676,44 +839,58 @@ export default function App() {
                       key={row.name}
                       className="flex items-center justify-between gap-1 text-[9.5px] font-bold"
                     >
-                      <div className="flex min-w-0 items-center gap-1">
-                        <span className="tabular-nums w-2.5 text-[8.5px] text-slate-400">
+                      <div className="flex min-w-0 flex-1 items-center gap-1">
+                        <span className="tabular-nums w-2 shrink-0 text-[8.5px] text-slate-400">
                           {idx + 1}
                         </span>
                         <span
-                          style={{ backgroundColor: colorForName(row.name) }}
+                          style={{
+                            backgroundColor: colorForName(row.name),
+                            boxShadow: row.rankLabel && row.rankColor ? `0 0 0 1.5px ${row.rankColor}` : undefined,
+                          }}
                           className="flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded-full text-[8px] font-black text-white"
                         >
                           {row.name.charAt(0).toUpperCase()}
                         </span>
-                        <span className="max-w-[54px] truncate text-slate-100">{row.name}</span>
+                        <span className="min-w-0 truncate text-slate-100">{row.name}</span>
                       </div>
-                      <span className="tabular-nums font-black text-amber-300">{row.wins}</span>
+                      <div className="flex shrink-0 items-center gap-1">
+                        {row.rankLabel && (
+                          <span
+                            style={{ backgroundColor: row.rankColor || '#334155' }}
+                            className="rounded px-1 text-[6px] font-black text-slate-950"
+                          >
+                            {row.rankLabel.slice(0, 3)}
+                          </span>
+                        )}
+                        <span className="tabular-nums font-black text-amber-300">{row.wins}</span>
+                      </div>
                     </div>
                   ))}
                 </div>
               </section>
 
-              {hud.topGifters.length > 0 && (
+              {hud.topSupporters.length > 0 && (
                 <section
-                  aria-label="Top Gifter"
-                  className="rounded-xl border border-amber-300/30 bg-[#09111a]/80 px-2 py-1.5"
+                  aria-label="Top Supporters"
+                  data-testid="top-supporters-card"
+                  className="rounded-xl border border-sky-400/30 bg-[#09111a]/82 px-2 py-1.5"
                 >
-                  <div className="mb-1 flex items-center gap-1 border-b border-white/15 pb-1 text-[8.5px] font-black tracking-wider text-amber-200">
-                    <Crown className="h-2.5 w-2.5 text-amber-300" />
-                    TOP GIFTER
+                  <div className="mb-1 flex items-center gap-1 border-b border-white/15 pb-1 text-[8.5px] font-black tracking-wider text-sky-300">
+                    <MessageSquare className="h-2.5 w-2.5 text-sky-300" />
+                    TOP SUPPORTERS
                   </div>
                   <div className="flex flex-col gap-1">
-                    {hud.topGifters.map((g, idx) => (
+                    {hud.topSupporters.map((s, idx) => (
                       <div
-                        key={g.name}
+                        key={s.name}
                         className="flex items-center justify-between gap-1 text-[9px] font-bold"
                       >
                         <span className="max-w-[66px] truncate text-slate-100">
-                          {idx + 1}. {g.name}
+                          {idx + 1}. {s.name}
                         </span>
-                        <span className="tabular-nums font-black text-amber-300">
-                          {g.coins}
+                        <span className="tabular-nums font-black text-sky-300">
+                          {s.count}
                         </span>
                       </div>
                     ))}
@@ -723,6 +900,42 @@ export default function App() {
             </>
           )}
         </div>
+
+        {/* Right Perimeter: Live Arena Next Vote Tally */}
+        {(() => {
+          const voteEntries = ALL_ARENA_THEMES.map((theme) => ({
+            theme,
+            count: Math.max(0, Math.round(hud.arenaVotes?.[theme] || 0)),
+          }))
+            .filter((entry) => entry.count > 0)
+            .sort((a, b) => b.count - a.count)
+            .slice(0, 3);
+          if (voteEntries.length === 0 || hud.bossRaid?.active) return null;
+          return (
+            <aside
+              aria-label="Voting Arena Berikutnya"
+              data-testid="arena-vote-tally"
+              className="pointer-events-none absolute top-[32%] right-2.5 z-15 flex w-[112px] flex-col gap-1 rounded-xl border border-cyan-400/35 bg-[#09111a]/82 px-2 py-1.5"
+            >
+              <div className="border-b border-white/15 pb-1 text-[8.5px] font-black tracking-wider text-cyan-300">
+                ARENA NEXT
+              </div>
+              {voteEntries.map((entry, idx) => (
+                <div
+                  key={entry.theme}
+                  className="flex items-center justify-between gap-1 text-[9px] font-bold"
+                >
+                  <span className={`min-w-0 truncate ${idx === 0 ? 'text-amber-300' : 'text-slate-100'}`}>
+                    {ARENA_META[entry.theme].name.split(' ')[0]}
+                  </span>
+                  <span className="tabular-nums shrink-0 font-black text-cyan-300">
+                    {entry.count}
+                  </span>
+                </div>
+              ))}
+            </aside>
+          );
+        })()}
 
         {/* Automatic Top Gifter Spotlight Banner */}
         {hud.spotlight && (
@@ -749,6 +962,43 @@ export default function App() {
           </div>
         )}
 
+        {/* Returning Loyal Viewer Welcome Banner */}
+        {hud.returningBanner &&
+          !hud.spotlight &&
+          !hud.transformCutin &&
+          !hud.beamActive &&
+          !hud.ultimateActive && (
+            <div
+              role="status"
+              aria-live="polite"
+              data-testid="returning-viewer-banner"
+              className="pointer-events-none absolute top-[22%] right-3 left-3 z-25 flex justify-center"
+            >
+              <div className="animate-notif flex items-center gap-2 rounded-xl border-2 border-cyan-300 bg-[#091522]/95 px-3 py-1.5 shadow-[0_8px_24px_rgba(0,0,0,0.68)]">
+                <Sparkles className="h-4 w-4 shrink-0 text-cyan-300" />
+                <div className="min-w-0 leading-tight">
+                  <div className="flex items-center gap-1 text-[8px] font-black tracking-wider text-cyan-300">
+                    <span>SELAMAT DATANG KEMBALI</span>
+                    {hud.returningBanner.rankLabel && (
+                      <span
+                        style={{ backgroundColor: hud.returningBanner.rankColor || '#334155' }}
+                        className="rounded px-1 text-[6.5px] font-black text-slate-950"
+                      >
+                        {hud.returningBanner.rankLabel}
+                      </span>
+                    )}
+                  </div>
+                  <div className="truncate text-[11.5px] font-black text-white">
+                    {hud.returningBanner.name}{' '}
+                    <span className="tabular-nums text-[9.5px] font-extrabold text-cyan-200">
+                      · Kunjungan #{hud.returningBanner.visits}
+                    </span>
+                  </div>
+                </div>
+              </div>
+            </div>
+          )}
+
         {/* Commander Welcome Celebration Banner (for joined viewers) */}
         {hud.commanderWelcome &&
           !hud.spotlight &&
@@ -768,8 +1018,18 @@ export default function App() {
                     : 'border-sky-400'
                 }`}
               >
-                <div className="text-[8px] font-black tracking-wider text-amber-300">
-                  KOMANDAN BARU! · {STYLE_DISPLAY_NAMES[hud.commanderWelcome.styleKey].toUpperCase()} ({hud.commanderWelcome.fighterName.toUpperCase()})
+                <div className="flex items-center gap-1.5 text-[8px] font-black tracking-wider text-amber-300">
+                  <span>
+                    KOMANDAN BARU! · {STYLE_DISPLAY_NAMES[hud.commanderWelcome.styleKey].toUpperCase()} ({hud.commanderWelcome.fighterName.toUpperCase()})
+                  </span>
+                  {hud.commanderWelcome.rankLabel && (
+                    <span
+                      style={{ backgroundColor: hud.commanderWelcome.rankColor || '#334155' }}
+                      className="rounded px-1 py-0.2 text-[7px] font-black text-slate-950"
+                    >
+                      {hud.commanderWelcome.rankLabel}
+                    </span>
+                  )}
                 </div>
                 <div className="truncate text-[12.5px] font-black text-white">
                   {hud.commanderWelcome.user} +14 RAGE!
@@ -927,8 +1187,60 @@ export default function App() {
           )}
         </div>
 
+        {/* Round MVP Recap Card during KO banner transition */}
+        {hud.roundRecap && !hud.bossRaid?.active && (
+          <div
+            data-testid="round-recap-card"
+            role="status"
+            aria-live="polite"
+            className="pointer-events-none absolute bottom-[72px] right-2.5 left-2.5 z-30 flex justify-center"
+          >
+            <div className="animate-notif flex w-full max-w-[340px] flex-col rounded-xl border border-amber-400/50 bg-[#09111a]/95 px-2.5 py-2 shadow-2xl">
+              <div className="flex items-center justify-between border-b border-white/10 pb-1">
+                <span className="text-[9px] font-black tracking-wider text-amber-300">
+                  REKAP RONDE · {hud.roundRecap.winnerName.toUpperCase()} ({hud.roundRecap.winnerWins}W)
+                </span>
+                <span className="tabular-nums rounded bg-amber-400/20 px-1 text-[7.5px] font-black text-amber-300">
+                  KO FINISHER
+                </span>
+              </div>
+              <div className="mt-1 flex items-center justify-between gap-1 text-[8.5px]">
+                <div className="flex min-w-0 flex-1 flex-col">
+                  <span className="text-[7.5px] font-bold text-slate-400">MVP Ronde</span>
+                  <span className="truncate font-black text-white">{hud.roundRecap.mvpName}</span>
+                  <span className="tabular-nums truncate text-[7px] text-slate-300">
+                    {hud.roundRecap.mvpDetail}
+                  </span>
+                </div>
+                <div aria-hidden="true" className="h-6 w-px bg-white/10" />
+                <div className="flex min-w-0 flex-1 flex-col px-1">
+                  <span className="text-[7.5px] font-bold text-slate-400">Top Damage</span>
+                  <span className="truncate font-black text-rose-300">
+                    {hud.roundRecap.topDamagerName}
+                  </span>
+                  <span className="tabular-nums truncate text-[7px] text-rose-200">
+                    {hud.roundRecap.topDamagerValue.toLocaleString()} DMG
+                  </span>
+                </div>
+                <div aria-hidden="true" className="h-6 w-px bg-white/10" />
+                <div className="flex min-w-0 flex-1 flex-col text-right">
+                  <span className="text-[7.5px] font-bold text-slate-400">Top Supporter</span>
+                  <span className="truncate font-black text-sky-300">
+                    {hud.roundRecap.topSupporterName || 'Belum ada'}
+                  </span>
+                  <span className="tabular-nums truncate text-[7px] text-sky-200">
+                    {(hud.roundRecap.topSupporterCount || 0) > 0
+                      ? `${hud.roundRecap.topSupporterCount} Chat`
+                      : '-'}
+                  </span>
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
+
         {/* Bottom Live Chat Feed + Interactive Meter Strip + Command Legend */}
-        <div className="pointer-events-none absolute right-2.5 bottom-2 left-2.5 z-15 flex flex-col items-center gap-1.5">
+        <div className="pointer-events-none absolute right-2.5 bottom-[max(0.5rem,env(safe-area-inset-bottom))] left-2.5 z-15 flex flex-col items-center gap-1.5">
           {settings.showChatFeed && hud.chatLogs.length > 0 && (
             <div
               data-testid="live-chat-feed"
@@ -952,6 +1264,19 @@ export default function App() {
                       {msg.badge}
                     </span>
                   )}
+                  {msg.rankLabel && (
+                    <span className="shrink-0 rounded bg-white/15 px-1 text-[7px] font-black text-amber-200">
+                      {msg.rankLabel}
+                    </span>
+                  )}
+                  {msg.roleBadge && (
+                    <span
+                      style={{ color: msg.roleColor || '#38bdf8', borderColor: `${msg.roleColor || '#38bdf8'}55` }}
+                      className="shrink-0 rounded border bg-slate-950/70 px-1 text-[6.5px] font-black"
+                    >
+                      {msg.roleBadge}
+                    </span>
+                  )}
                   <span
                     style={{ color: colorForName(msg.user) }}
                     className="max-w-[74px] shrink-0 truncate font-black"
@@ -971,15 +1296,15 @@ export default function App() {
             </div>
           )}
 
-          <div className="flex w-full items-center gap-1.5 rounded-xl border border-white/15 bg-[#09111a]/82 px-2 py-1.5">
-            {/* Like Goal */}
+          <div className="flex w-full items-center gap-1 rounded-xl border border-white/15 bg-[#09111a]/82 px-2 py-1.5">
+            {/* Like Goal (filled by chat 'like'/'tap') */}
             <div className="flex min-w-0 flex-1 flex-col gap-0.5">
-              <div className="flex items-center justify-between text-[8px] font-black text-rose-200">
+              <div className="flex items-center justify-between text-[7.5px] font-black text-rose-200">
                 <span className="flex items-center gap-0.5">
-                  <Heart className="h-2.5 w-2.5 fill-rose-400 text-rose-400" />
+                  <Heart className="h-2 w-2 fill-rose-400 text-rose-400" />
                   LIKE
                 </span>
-                <span data-testid="like-goal-text" className="tabular-nums">
+                <span data-testid="like-goal-text" className="tabular-nums text-[7.5px]">
                   {hud.likeGoal.current}/{hud.likeGoal.target}
                 </span>
               </div>
@@ -993,20 +1318,41 @@ export default function App() {
 
             <div aria-hidden="true" className="h-5 w-px bg-white/15" />
 
-            {/* Chat Hype Bonus */}
+            {/* Chat Event Target */}
             <div className="flex min-w-0 flex-1 flex-col gap-0.5">
-              <div className="flex items-center justify-between text-[8px] font-black text-amber-200">
+              <div className="flex items-center justify-between text-[7.5px] font-black text-amber-200">
                 <span className="flex items-center gap-0.5">
-                  <Flame className="h-2.5 w-2.5 fill-amber-400 text-amber-400" />
-                  HYPE
+                  <Crown className="h-2 w-2 text-amber-400" />
+                  EVENT
                 </span>
-                <span data-testid="chat-hype-text" className="tabular-nums">
-                  {hud.chatHype.current}/{hud.chatHype.target}
+                <span data-testid="gift-goal-text" className="tabular-nums text-[7.5px]">
+                  {hud.giftGoal.current}/{hud.giftGoal.target}
                 </span>
               </div>
               <div className="h-1.5 w-full overflow-hidden rounded-full bg-slate-800">
                 <div
                   className="h-full bg-amber-400 transition-[width] duration-150"
+                  style={{ width: `${giftPct}%` }}
+                />
+              </div>
+            </div>
+
+            <div aria-hidden="true" className="h-5 w-px bg-white/15" />
+
+            {/* Chat Hype Bonus */}
+            <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+              <div className="flex items-center justify-between text-[7.5px] font-black text-orange-200">
+                <span className="flex items-center gap-0.5">
+                  <Flame className="h-2 w-2 fill-orange-400 text-orange-400" />
+                  HYPE
+                </span>
+                <span data-testid="chat-hype-text" className="tabular-nums text-[7.5px]">
+                  {hud.chatHype.current}/{hud.chatHype.target}
+                </span>
+              </div>
+              <div className="h-1.5 w-full overflow-hidden rounded-full bg-slate-800">
+                <div
+                  className="h-full bg-orange-400 transition-[width] duration-150"
                   style={{ width: `${hypePct}%` }}
                 />
               </div>
@@ -1016,11 +1362,11 @@ export default function App() {
 
             {/* Team Vote Tally */}
             <div className="flex min-w-0 flex-1 flex-col gap-0.5">
-              <div className="flex items-center justify-between text-[8px] font-black">
+              <div className="flex items-center justify-between text-[7.5px] font-black">
                 <span data-testid="vote-p1" className="tabular-nums text-orange-300">
                   1:{hud.votes.p1}
                 </span>
-                <span className="text-[7px] tracking-wider text-slate-400">VOTE</span>
+                <span className="text-[6.5px] tracking-wider text-slate-400">VOTE</span>
                 <span data-testid="vote-p2" className="tabular-nums text-sky-300">
                   2:{hud.votes.p2}
                 </span>
@@ -1034,10 +1380,10 @@ export default function App() {
             </div>
           </div>
 
-          <div className="flex max-w-full items-center gap-1.5 truncate rounded-lg bg-[#09111a]/84 px-2.5 py-1 text-[8.5px] font-extrabold text-slate-100">
+          <div className="flex max-w-full items-center gap-1 sm:gap-1.5 overflow-hidden whitespace-nowrap rounded-lg bg-[#09111a]/86 px-2 sm:px-2.5 py-1 text-[8px] sm:text-[8.5px] font-extrabold text-slate-100">
             {hud.beamActive ? (
               <>
-                <span className="text-amber-300">CLASH:</span>
+                <span className="text-amber-300">CHAT:</span>
                 <span className="text-orange-300">1</span>
                 <span aria-hidden="true" className="text-slate-500">/</span>
                 <span className="text-sky-300">2</span>
@@ -1048,7 +1394,7 @@ export default function App() {
               </>
             ) : hud.bossRaid?.active ? (
               <>
-                <span className="text-rose-400">RAID:</span>
+                <span className="text-rose-400">CHAT RAID:</span>
                 <span className="text-orange-300">gas</span>
                 <span aria-hidden="true" className="text-slate-500">·</span>
                 <span className="text-sky-300">tembak</span>
@@ -1057,11 +1403,13 @@ export default function App() {
                 <span aria-hidden="true" className="text-slate-500">·</span>
                 <span className="text-emerald-300">heal</span>
                 <span aria-hidden="true" className="text-slate-500">·</span>
+                <span className="text-cyan-300">bantu</span>
+                <span aria-hidden="true" className="text-slate-500">·</span>
                 <span className="text-yellow-300">api/es/petir</span>
               </>
             ) : (
               <>
-                <span className="text-amber-300">KETIK:</span>
+                <span className="text-amber-300">CHAT:</span>
                 <span className="text-sky-300">ikut</span>
                 <span aria-hidden="true" className="text-slate-500">·</span>
                 <span>1/2</span>
@@ -1070,9 +1418,13 @@ export default function App() {
                 <span aria-hidden="true" className="text-slate-500">·</span>
                 <span className="text-emerald-300">heal</span>
                 <span aria-hidden="true" className="text-slate-500">·</span>
+                <span className="text-cyan-300">bantu</span>
+                <span aria-hidden="true" className="text-slate-500">·</span>
                 <span className="text-amber-200">ult</span>
                 <span aria-hidden="true" className="text-slate-500">·</span>
-                <span className="text-yellow-300">api/es/petir</span>
+                <span className="text-rose-300">boss</span>
+                <span aria-hidden="true" className="text-slate-500">·</span>
+                <span className="text-yellow-300">meteor</span>
               </>
             )}
           </div>
@@ -1097,9 +1449,11 @@ export default function App() {
             onUpdateSettings={(patch) => engineRef.current?.updateSettings(patch)}
             onApplyPreset={(presetId) => engineRef.current?.applyPreset(presetId)}
             onClearSavedData={() => engineRef.current?.clearSavedData()}
+            onClearCache={() => engineRef.current?.clearSpriteCaches()}
             onCycleStyle={(side) => engineRef.current?.cycleFighterStyle(side)}
             onJoinViewer={(name) => engineRef.current?.joinViewer(name)}
             onHeal={(side) => engineRef.current?.triggerHeal(side)}
+            onTriggerAssist={(side) => engineRef.current?.triggerAssistStrike(side, 'Host')}
             onPowerUp={(side) => engineRef.current?.triggerPowerUp(side)}
             onRush={(side) => engineRef.current?.triggerRushCombo(side)}
             onVanish={(side) => engineRef.current?.triggerInstantVanish(side)}
@@ -1116,15 +1470,25 @@ export default function App() {
             onSimulateTopGifter={(name, coins) =>
               engineRef.current?.simulateTopGifter(name, coins)
             }
+            onSimulateReturningViewer={(name) =>
+              engineRef.current?.simulateReturningViewer(name)
+            }
             onSimulateChat={(user, text) =>
               engineRef.current?.simulateChat(user, text)
             }
             onSpawnOrb={() => engineRef.current?.spawnArenaOrb()}
+            onTriggerArenaEvent={(ev: ArenaEventType | undefined) =>
+              engineRef.current?.triggerArenaEvent(ev)
+            }
             onStartBossRaid={(hp) => engineRef.current?.startBossRaid(hp)}
             onStopBossRaid={() => engineRef.current?.endBossRaid(false)}
             onAttackBossRaid={(attacker, damage) =>
               engineRef.current?.attackBossRaid(attacker, damage)
             }
+            onStartTournament={(size: TournamentSize) =>
+              engineRef.current?.startTournament(size)
+            }
+            onStopTournament={() => engineRef.current?.stopTournament()}
             onToggleLiveMode={handleToggleLiveMode}
             onReset={() => engineRef.current?.resetArena()}
           />

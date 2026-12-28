@@ -1,17 +1,8 @@
 import bundledSpriteUrls from 'virtual:sprite-urls';
-import { ArenaThemeKey, BossPoseKey, Fighter, FighterStyleKey } from './types';
+import { resolveSuperSpritePose } from './rules';
+import { ArenaThemeKey, BossPoseKey, Fighter, FighterStyleKey, SpritePoseKey } from './types';
 
-export type SpritePoseKey =
-  | 'idle'
-  | 'walk'
-  | 'jump'
-  | 'attack'
-  | 'punch_l'
-  | 'uppercut'
-  | 'kick'
-  | 'kick_l'
-  | 'beam'
-  | 'hurt';
+export type { SpritePoseKey };
 
 export type VfxSpriteKey =
   | 'aura_solar'
@@ -103,7 +94,11 @@ function startNextLoads(): void {
       activeLoads = Math.max(0, activeLoads - 1);
       if (ok && isImageReady(entry.img)) {
         entry.status = 'loaded';
+        if (typeof entry.img.decode === 'function') {
+          entry.img.decode().catch(() => {});
+        }
         startNextLoads();
+        scheduleIdlePreload();
         return;
       }
 
@@ -228,14 +223,64 @@ vfxSprites.fx_kiblast = registerSprite('fx_kiblast.webp', 2);
 
 for (const style of ['solar', 'emerald'] as const) {
   fighterSprites[style].idle = registerSprite(`${style}_idle.webp`, 0);
+  superFighterSprites[style].idle = registerSprite(`${style}_super_idle.webp`, 2);
   for (const pose of ['walk', 'attack', 'kick', 'hurt'] as const) {
     fighterSprites[style][pose] = registerSprite(`${style}_${pose}.webp`, 1);
   }
 }
 
+const IDLE_WARM_FILES: string[] = [
+  'aura_solar.webp',
+  'aura_azure.webp',
+  'aura_violet.webp',
+  'fx_beam_solar.webp',
+  'fx_beam_azure.webp',
+  'fx_clash_core.webp',
+  'fx_orb_violet.webp',
+  'azure_idle.webp',
+  'violet_idle.webp',
+  'crimson_idle.webp',
+  'amber_idle.webp',
+  'boss_titan.webp',
+  'solar_super_attack.webp',
+  'solar_super_kick.webp',
+  'solar_super_beam.webp',
+  'emerald_super_attack.webp',
+  'emerald_super_kick.webp',
+  'emerald_super_beam.webp',
+];
+let idleWarmIdx = 0;
+let idleWarmTimer: number | null = null;
+
+function scheduleIdlePreload(): void {
+  if (typeof window === 'undefined' || typeof Image === 'undefined') return;
+  if (idleWarmTimer !== null || idleWarmIdx >= IDLE_WARM_FILES.length) return;
+  if (activeLoads > 0 || pendingQueue.length > 0) return;
+
+  idleWarmTimer = window.setTimeout(() => {
+    idleWarmTimer = null;
+    if (activeLoads > 0 || pendingQueue.length > 0) return;
+    while (idleWarmIdx < IDLE_WARM_FILES.length) {
+      const file = IDLE_WARM_FILES[idleWarmIdx++];
+      if (!allEntries.has(file)) {
+        registerSprite(file, 3);
+        startNextLoads();
+        return;
+      }
+    }
+  }, 420);
+}
+
 startNextLoads();
 
+const IS_MOBILE_VIEWPORT =
+  typeof window !== 'undefined' &&
+  (window.innerWidth <= 540 ||
+    (typeof window.matchMedia === 'function' && window.matchMedia('(pointer: coarse)').matches));
+const MAX_TINTED_CACHE = IS_MOBILE_VIEWPORT ? 64 : 160;
+const MAX_FILTERED_CACHE = IS_MOBILE_VIEWPORT ? 48 : 120;
 const tintedCache = new Map<string, HTMLCanvasElement>();
+const filteredCache = new Map<string, HTMLCanvasElement>();
 let lastReadyArenaTheme: ArenaThemeKey | null = null;
 
 export function getSpriteLoadStats(): {
@@ -333,6 +378,22 @@ function getFallbackPoseList(resolvedPose: SpritePoseKey): SpritePoseKey[] {
   return list;
 }
 
+export function prefetchSuperSprites(styleKey: FighterStyleKey): void {
+  const poses: SpritePoseKey[] = STYLES_WITH_UPPERCUT.has(styleKey)
+    ? ['idle', 'attack', 'kick', 'beam', 'hurt', 'uppercut']
+    : ['idle', 'attack', 'kick', 'beam', 'hurt'];
+  let queuedNew = false;
+  for (const p of poses) {
+    if (!superFighterSprites[styleKey][p]) {
+      superFighterSprites[styleKey][p] = registerSprite(`${styleKey}_super_${p}.webp`, p === 'idle' ? 0 : 1);
+      queuedNew = true;
+    } else {
+      ensureAndPrioritizeSprite(`${styleKey}_super_${p}.webp`, p === 'idle' ? 0 : 1, false);
+    }
+  }
+  if (queuedNew) startNextLoads();
+}
+
 export function getFighterSprite(
   styleKey: FighterStyleKey,
   pose: SpritePoseKey,
@@ -341,13 +402,28 @@ export function getFighterSprite(
   const resolvedPose: SpritePoseKey =
     pose === 'uppercut' && !STYLES_WITH_UPPERCUT.has(styleKey) ? 'punch_l' : pose;
 
-  if (superMode && hasSuperPoseFile(styleKey, resolvedPose)) {
-    const superFile = `${styleKey}_super_${resolvedPose}.webp`;
-    if (!superFighterSprites[styleKey][resolvedPose]) {
-      superFighterSprites[styleKey][resolvedPose] = registerSprite(superFile, 0);
+  if (superMode) {
+    const superPose = resolveSuperSpritePose(styleKey, resolvedPose);
+    if (hasSuperPoseFile(styleKey, superPose)) {
+      const superFile = `${styleKey}_super_${superPose}.webp`;
+      if (!superFighterSprites[styleKey][superPose]) {
+        superFighterSprites[styleKey][superPose] = registerSprite(superFile, 0);
+      }
+      const superReady = ensureAndPrioritizeSprite(superFile, 0);
+      if (isImageReady(superReady)) return superReady;
     }
-    const superReady = ensureAndPrioritizeSprite(superFile, 0);
-    if (isImageReady(superReady)) return superReady;
+
+    // Pre-warm remaining Super sprites and fall back to ANY ready Super sprite first
+    // so enraged hair color stays consistent across walk, jump, punch_l, and kick_l frames.
+    prefetchSuperSprites(styleKey);
+    const superFallbacks = getFallbackPoseList(superPose);
+    for (const fp of superFallbacks) {
+      const cand = superFighterSprites[styleKey]?.[fp];
+      if (isImageReady(cand)) return cand;
+    }
+    for (const img of Object.values(superFighterSprites[styleKey])) {
+      if (isImageReady(img)) return img;
+    }
   }
 
   if (hasBasePoseFile(styleKey, resolvedPose)) {
@@ -411,7 +487,11 @@ export function getTintedSprite(
   const srcKey = src.currentSrc || src.src;
   const key = `${srcKey}::${color}`;
   const cached = tintedCache.get(key);
-  if (cached) return cached;
+  if (cached) {
+    tintedCache.delete(key);
+    tintedCache.set(key, cached);
+    return cached;
+  }
 
   try {
     const size = 256;
@@ -426,8 +506,8 @@ export function getTintedSprite(
     octx.fillStyle = color;
     octx.fillRect(0, 0, size, size);
 
-    // Cap cache size to avoid unbounded memory growth on long TikTok lives
-    if (tintedCache.size > 160) {
+    // LRU cap to avoid unbounded memory growth on long TikTok lives
+    if (tintedCache.size >= MAX_TINTED_CACHE) {
       const oldest = tintedCache.keys().next().value;
       if (oldest) tintedCache.delete(oldest);
     }
@@ -435,6 +515,67 @@ export function getTintedSprite(
     return off;
   } catch {
     return null;
+  }
+}
+
+/**
+ * Offscreen LRU cache for CSS filter effects (hue-rotate, brightness, saturate, contrast).
+ * Eliminates per-frame ctx.filter rasterization on the main Canvas2D render path.
+ */
+export function getFilteredSprite(
+  src: HTMLImageElement | HTMLCanvasElement | null | undefined,
+  cacheKey: string,
+  filterCss: string,
+  targetSize = 256,
+): HTMLCanvasElement | HTMLImageElement | null {
+  if (!src) return null;
+  if (!filterCss || filterCss === 'none') return src;
+  if (src instanceof HTMLImageElement && !isImageReady(src)) return null;
+
+  const srcKey = src instanceof HTMLImageElement ? src.currentSrc || src.src : cacheKey;
+  const key = `${srcKey}::${filterCss}::${targetSize}`;
+  const cached = filteredCache.get(key);
+  if (cached) {
+    filteredCache.delete(key);
+    filteredCache.set(key, cached);
+    return cached;
+  }
+
+  try {
+    const w = Math.max(
+      32,
+      targetSize > 0
+        ? targetSize
+        : src instanceof HTMLImageElement
+          ? src.naturalWidth
+          : src.width,
+    );
+    const h = Math.max(
+      32,
+      targetSize > 0
+        ? targetSize
+        : src instanceof HTMLImageElement
+          ? src.naturalHeight
+          : src.height,
+    );
+    const off = document.createElement('canvas');
+    off.width = w;
+    off.height = h;
+    const octx = off.getContext('2d');
+    if (!octx) return src;
+
+    octx.filter = filterCss;
+    octx.drawImage(src, 0, 0, w, h);
+    octx.filter = 'none';
+
+    if (filteredCache.size >= MAX_FILTERED_CACHE) {
+      const oldest = filteredCache.keys().next().value;
+      if (oldest) filteredCache.delete(oldest);
+    }
+    filteredCache.set(key, off);
+    return off;
+  } catch {
+    return src;
   }
 }
 
@@ -487,3 +628,12 @@ export function resolveSpritePose(f: Fighter): SpritePoseKey {
   if (f.state === 'dash' || Math.abs(f.vx) > 24) return 'walk';
   return 'idle';
 }
+
+export function clearSpriteCaches(): { tinted: number; filtered: number } {
+  const tinted = tintedCache.size;
+  const filtered = filteredCache.size;
+  tintedCache.clear();
+  filteredCache.clear();
+  return { tinted, filtered };
+}
+

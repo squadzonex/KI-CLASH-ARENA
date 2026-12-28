@@ -8,6 +8,18 @@ export type FighterStyleKey =
   | 'crimson'
   | 'amber';
 
+export type SpritePoseKey =
+  | 'idle'
+  | 'walk'
+  | 'jump'
+  | 'attack'
+  | 'punch_l'
+  | 'uppercut'
+  | 'kick'
+  | 'kick_l'
+  | 'beam'
+  | 'hurt';
+
 export type BackgroundMode = 'normal' | 'chroma' | 'transparent';
 
 export type ArenaThemeKey = 'canyon' | 'temple' | 'cyber' | 'volcano';
@@ -24,7 +36,8 @@ export type GiftActionKey =
   | 'barrage'
   | 'flurry'
   | 'ultimate'
-  | 'clash';
+  | 'clash'
+  | 'assist';
 
 export interface GiftMappingRule {
   id: string;
@@ -52,15 +65,69 @@ export interface LikeGoalState {
   combosTriggered: number;
 }
 
+export interface GiftGoalState {
+  current: number;
+  target: number;
+  milestonesTriggered: number;
+}
+
+export type RoundModifierKey =
+  | 'normal'
+  | 'double_rage'
+  | 'sudden_death'
+  | 'element_overload';
+
+export type ArenaEventType = 'orb_rain' | 'meteor_storm' | 'ki_surge';
+
+export interface MeteorHazard {
+  id: number;
+  x: number;
+  y: number;
+  startY: number;
+  targetY: number;
+  vx: number;
+  vy: number;
+  radius: number;
+  life: number;
+  maxLife: number;
+  impacted: boolean;
+}
+
+export interface ArenaEventState {
+  type: ArenaEventType;
+  label: string;
+  accentColor: string;
+  timer: number;
+  maxTimer: number;
+  spawnCd: number;
+}
+
+export interface RoundModifierMeta {
+  key: RoundModifierKey;
+  label: string;
+  shortTag: string;
+  description: string;
+  badgeBg: string;
+  badgeText: string;
+  rageGainMult: number;
+  damageMult: number;
+  hpStartRatio: number;
+}
+
 export interface StudioSettings {
   backgroundMode: BackgroundMode;
   arenaMode: ArenaSelectionMode;
   fpsTarget: FpsTarget;
   likeGoalTarget: number;
+  giftGoalTarget: number;
   showChatFeed: boolean;
   bgmEnabled: boolean;
   announcerEnabled: boolean;
   autoBossRaid: boolean;
+  bossAutoInterval: number;
+  fighterMaxHp: number;
+  adaptiveQuality: boolean;
+  autoCrowdEnabled: boolean;
   defaultP1Name: string;
   defaultP2Name: string;
   giftMappings: GiftMappingRule[];
@@ -85,6 +152,30 @@ export interface UltimateMoveMeta {
   color: string;
   accent: string;
   damage: number;
+}
+
+export interface ElementPerkMeta {
+  styleKey: FighterStyleKey;
+  shortBadge: string;
+  perkName: string;
+  perkSummary: string;
+  damageMult: number;
+  critBonus: number;
+  tempoMult: number;
+  lifestealRatio: number;
+  burnDps: number;
+  burnDuration: number;
+  chillDuration: number;
+  rageSiphon: number;
+  badgeColor: string;
+}
+
+export interface ViewerRankMeta {
+  tier: number;
+  label: string;
+  minPoints: number;
+  color: string;
+  textColor: string;
 }
 
 export interface FighterStyle {
@@ -214,6 +305,11 @@ export interface Fighter {
   action: FighterAction | null;
   lastActionType?: ActionType;
   hueShift?: number;
+  burnTimer: number;
+  burnTickCd: number;
+  burnAttackerSide: FighterSide | null;
+  chillTimer: number;
+  shockTimer: number;
   state: FighterState;
   stateTimer: number;
   aiCd: number;
@@ -401,6 +497,8 @@ export interface CameraState {
 export interface LeaderboardEntry {
   name: string;
   wins: number;
+  rankLabel?: string;
+  rankColor?: string;
 }
 
 export interface ChatLogItem {
@@ -411,6 +509,9 @@ export interface ChatLogItem {
   color: string;
   team?: FighterSide;
   streak?: number;
+  rankLabel?: string;
+  roleBadge?: string;
+  roleColor?: string;
 }
 
 export interface ChatHypeState {
@@ -426,6 +527,8 @@ export interface CommanderWelcome {
   fighterName: string;
   styleKey: FighterStyleKey;
   commandCount: number;
+  rankLabel?: string;
+  rankColor?: string;
 }
 
 export interface TransformCutinState {
@@ -460,6 +563,48 @@ export interface SpotlightState {
   name: string;
   coins: number;
   label: string;
+}
+
+export interface SupporterEntry {
+  name: string;
+  count: number;
+  roleLabel?: string;
+  roleColor?: string;
+}
+
+export type TournamentSize = 4 | 8;
+
+export interface TournamentMatch {
+  p1: string;
+  p2: string;
+  winner?: string;
+}
+
+export interface TournamentState {
+  active: boolean;
+  size: TournamentSize;
+  round: number;
+  maxRounds: number;
+  matchIndex: number;
+  matches: TournamentMatch[];
+  winners: string[];
+  champion: string | null;
+}
+
+export interface ReturningViewerProfile {
+  name: string;
+  visits: number;
+  lastSeenAt: number;
+  totalChats: number;
+}
+
+export interface ReturningBannerState {
+  id: number;
+  name: string;
+  visits: number;
+  totalChats: number;
+  rankLabel?: string;
+  rankColor?: string;
 }
 
 export interface BossRaiderEntry {
@@ -561,17 +706,57 @@ export interface NameplateRect {
   showBadge: boolean;
 }
 
+export interface AssistStriker {
+  id: number;
+  x: number;
+  y: number;
+  targetX: number;
+  side: FighterSide;
+  supporter: string;
+  style: FighterStyle;
+  hueShift?: number;
+  facing: 1 | -1;
+  timer: number;
+  maxTimer: number;
+  slashDone: boolean;
+}
+
+export interface RoundDamageEntry {
+  name: string;
+  damage: number;
+  actions: number;
+  side: FighterSide;
+}
+
+export interface RoundRecapInfo {
+  winnerName: string;
+  winnerSide: FighterSide;
+  winnerWins: number;
+  mvpName: string;
+  mvpDetail: string;
+  topDamagerName: string;
+  topDamagerValue: number;
+  topGifterName: string | null;
+  topGifterCoins: number;
+  topSupporterName?: string | null;
+  topSupporterCount?: number;
+}
+
 export interface HudSnapshot {
   queue: string[];
   leaderboard: LeaderboardEntry[];
   topGifters: GifterEntry[];
+  topSupporters: SupporterEntry[];
   notifs: NotifItem[];
   chatLogs: ChatLogItem[];
   spotlight: SpotlightState | null;
   commanderWelcome: CommanderWelcome | null;
+  returningBanner: ReturningBannerState | null;
+  tournament: TournamentState | null;
   transformCutin: TransformCutinState | null;
   votes: TeamVotes;
   likeGoal: LikeGoalState;
+  giftGoal: GiftGoalState;
   chatHype: ChatHypeState;
   beamActive: boolean;
   beamPhase: 'charge' | 'firing' | 'none';
@@ -585,6 +770,8 @@ export interface HudSnapshot {
   p2Style: FighterStyleKey;
   p1Hp: number;
   p2Hp: number;
+  p1MaxHp: number;
+  p2MaxHp: number;
   p1Rage: number;
   p2Rage: number;
   p1Super: boolean;
@@ -594,7 +781,26 @@ export interface HudSnapshot {
   p1Wins: number;
   p2Wins: number;
   arenaTheme: ArenaThemeKey;
+  arenaVotes?: Partial<Record<ArenaThemeKey, number>>;
   floorDamage: number;
+  roundsToNextBoss: number | null;
+  roundModifier: RoundModifierKey;
+  championBounty: {
+    side: FighterSide;
+    name: string;
+    wins: number;
+    bountyPoints: number;
+    tierLabel: string;
+  } | null;
+  arenaEvent: {
+    type: ArenaEventType;
+    label: string;
+    accentColor: string;
+    remaining: number;
+  } | null;
+  koFinisherActive: boolean;
+  autoCrowdIdleActive: boolean;
+  roundRecap: RoundRecapInfo | null;
   bossRaid: BossRaidHudInfo | null;
   winnerText: string | null;
 }
@@ -621,6 +827,8 @@ export interface ArenaWorld {
   koSlowMoTimer: number;
   koZoomFocusX: number;
   koZoomFocusY: number;
+  mangaSlashFlash: number;
+  mangaSlashAngle: number;
   time: number;
   hitstop: number;
   impactFlash: number;
@@ -641,6 +849,10 @@ export interface ArenaWorld {
   rocks: FloatingRock[];
   craters: Crater[];
   floatTexts: FloatText[];
+  meteors: MeteorHazard[];
+  roundModifier: RoundModifierKey;
+  arenaEvent: ArenaEventState | null;
+  assistStrikers: AssistStriker[];
   transformSeq: TransformCutinState | null;
   beamClash: BeamClashState | null;
   ultimateSeq: UltimateSequenceState | null;

@@ -1,5 +1,6 @@
 import {
   ActionType,
+  ArenaEventType,
   ArenaSelectionMode,
   ArenaThemeKey,
   BackgroundMode,
@@ -7,20 +8,34 @@ import {
   BossRaidAttackType,
   BossRaidState,
   ChatHypeState,
+  ElementPerkMeta,
   FighterSide,
   FighterState,
   FighterStyle,
   FighterStyleKey,
   FpsTarget,
   GiftActionKey,
+  GiftGoalState,
   GiftMappingRule,
   GifterEntry,
+  HudSnapshot,
   IncomingEvent,
   LeaderboardEntry,
   LikeGoalState,
+  ReturningViewerProfile,
+  RoundDamageEntry,
+  RoundModifierKey,
+  RoundModifierMeta,
+  RoundRecapInfo,
+  SpritePoseKey,
   StudioPreset,
   StudioSettings,
+  SupporterEntry,
+  TournamentMatch,
+  TournamentSize,
+  TournamentState,
   UltimateMoveMeta,
+  ViewerRankMeta,
 } from './types';
 
 export const ALL_ARENA_THEMES: ArenaThemeKey[] = [
@@ -102,6 +117,296 @@ export const STYLE_DISPLAY_NAMES: Record<FighterStyleKey, string> = {
   crimson: 'Crimson',
   amber: 'Thunder',
 };
+
+export const ELEMENT_PERKS: Record<FighterStyleKey, ElementPerkMeta> = {
+  solar: {
+    styleKey: 'solar',
+    shortBadge: 'API',
+    perkName: 'Solar Burn',
+    perkSummary: 'Bakar target (14 dmg/dtk) +4% DMG',
+    damageMult: 1.04,
+    critBonus: 0,
+    tempoMult: 1.0,
+    lifestealRatio: 0,
+    burnDps: 14,
+    burnDuration: 2.7,
+    chillDuration: 0,
+    rageSiphon: 0,
+    badgeColor: '#f97316',
+  },
+  crimson: {
+    styleKey: 'crimson',
+    shortBadge: 'LAVA',
+    perkName: 'Magma Sear',
+    perkSummary: 'Bakar berat (18 dmg/dtk) +8% DMG',
+    damageMult: 1.08,
+    critBonus: 0,
+    tempoMult: 1.0,
+    lifestealRatio: 0,
+    burnDps: 18,
+    burnDuration: 3.0,
+    chillDuration: 0,
+    rageSiphon: 0,
+    badgeColor: '#ef4444',
+  },
+  azure: {
+    styleKey: 'azure',
+    shortBadge: 'ES',
+    perkName: 'Frost Chill',
+    perkSummary: 'Beku lambatkan gerak & rage lawan',
+    damageMult: 1.0,
+    critBonus: 0,
+    tempoMult: 1.0,
+    lifestealRatio: 0,
+    burnDps: 0,
+    burnDuration: 0,
+    chillDuration: 2.8,
+    rageSiphon: 0,
+    badgeColor: '#38bdf8',
+  },
+  amber: {
+    styleKey: 'amber',
+    shortBadge: 'PETIR',
+    perkName: 'Thunder Crit',
+    perkSummary: '+22% peluang CRIT & kejut petir',
+    damageMult: 1.03,
+    critBonus: 0.22,
+    tempoMult: 1.0,
+    lifestealRatio: 0,
+    burnDps: 0,
+    burnDuration: 0,
+    chillDuration: 0,
+    rageSiphon: 0,
+    badgeColor: '#eab308',
+  },
+  emerald: {
+    styleKey: 'emerald',
+    shortBadge: 'ANGIN',
+    perkName: 'Jade Gale',
+    perkSummary: 'Serangan +18% cepat & serap HP 18%',
+    damageMult: 1.0,
+    critBonus: 0,
+    tempoMult: 1.18,
+    lifestealRatio: 0.18,
+    burnDps: 0,
+    burnDuration: 0,
+    chillDuration: 0,
+    rageSiphon: 0,
+    badgeColor: '#10b981',
+  },
+  violet: {
+    styleKey: 'violet',
+    shortBadge: 'VOID',
+    perkName: 'Void Siphon',
+    perkSummary: '+12% DMG & hisap +6 Rage tiap hit',
+    damageMult: 1.12,
+    critBonus: 0,
+    tempoMult: 1.0,
+    lifestealRatio: 0,
+    burnDps: 0,
+    burnDuration: 0,
+    chillDuration: 0,
+    rageSiphon: 6,
+    badgeColor: '#a855f7',
+  },
+};
+
+export const VIEWER_RANKS: ViewerRankMeta[] = [
+  { tier: 1, label: 'PEMULA', minPoints: 0, color: '#475569', textColor: '#f8fafc' },
+  { tier: 2, label: 'PETARUNG', minPoints: 3, color: '#0284c7', textColor: '#ffffff' },
+  { tier: 3, label: 'KSATRIA', minPoints: 8, color: '#7c3aed', textColor: '#ffffff' },
+  { tier: 4, label: 'MASTER', minPoints: 16, color: '#ea580c', textColor: '#ffffff' },
+  { tier: 5, label: 'LEGEND', minPoints: 30, color: '#facc15', textColor: '#090e18' },
+];
+
+export function getViewerRank(points: number): ViewerRankMeta {
+  const safePts = Number.isFinite(points) ? Math.max(0, points) : 0;
+  let matched = VIEWER_RANKS[0];
+  for (const r of VIEWER_RANKS) {
+    if (safePts >= r.minPoints) matched = r;
+  }
+  return matched;
+}
+
+export function awardViewerPoints(
+  map: Record<string, number>,
+  rawName: string,
+  pts: number,
+): Record<string, number> {
+  const clean = sanitizeViewerName(rawName, 12);
+  if (!clean) return map;
+  const safePts = Math.max(0, Math.round(Number.isFinite(pts) ? pts : 0));
+  if (safePts <= 0) return map;
+  const key = clean.toLowerCase();
+  return {
+    ...map,
+    [key]: (map[key] || 0) + safePts,
+  };
+}
+
+export const BOSS_AUTO_INTERVAL = 3;
+export const BOSS_INTERVAL_OPTIONS = [2, 3, 5, 8] as const;
+export const FIGHTER_HP_OPTIONS = [600, 1000, 1500, 2000] as const;
+
+export function sanitizeBossInterval(raw: unknown): number {
+  const n = Math.round(Number(raw));
+  if (!Number.isFinite(n) || n < 2) return BOSS_AUTO_INTERVAL;
+  return Math.min(12, n);
+}
+
+export function sanitizeFighterMaxHp(raw: unknown): number {
+  const n = Math.round(Number(raw));
+  if (!Number.isFinite(n) || n < 400) return 1000;
+  return Math.min(5000, n);
+}
+
+export function sanitizeGiftGoalTarget(raw: unknown): number {
+  const n = Math.round(Number(raw));
+  if (!Number.isFinite(n) || n < 20) return 200;
+  return Math.min(50000, n);
+}
+
+export function computeRoundsUntilBoss(
+  roundsPlayed: number,
+  autoBossRaid: boolean,
+  interval = BOSS_AUTO_INTERVAL,
+): number | null {
+  if (!autoBossRaid) return null;
+  const safeInterval = sanitizeBossInterval(interval);
+  const safeRounds = Number.isFinite(roundsPlayed) ? Math.max(0, Math.floor(roundsPlayed)) : 0;
+  const rem = safeRounds % safeInterval;
+  return rem === 0 ? safeInterval : safeInterval - rem;
+}
+
+export const ROUND_MODIFIER_META: Record<RoundModifierKey, RoundModifierMeta> = {
+  normal: {
+    key: 'normal',
+    label: 'DUEL STANDAR',
+    shortTag: 'STANDAR',
+    description: 'Duel 1v1 klasik dengan pasif elemen aktif.',
+    badgeBg: '#334155',
+    badgeText: '#f8fafc',
+    rageGainMult: 1,
+    damageMult: 1,
+    hpStartRatio: 1,
+  },
+  double_rage: {
+    key: 'double_rage',
+    label: 'RONDE AMUKAN x2',
+    shortTag: 'RAGE x2',
+    description: 'Rage terisi 2x lebih cepat untuk Super Transformation!',
+    badgeBg: '#e11d48',
+    badgeText: '#ffffff',
+    rageGainMult: 2,
+    damageMult: 1.05,
+    hpStartRatio: 1,
+  },
+  sudden_death: {
+    key: 'sudden_death',
+    label: 'SUDDEN DEATH',
+    shortTag: 'SUDDEN',
+    description: 'HP awal 60% & damage +35% — KO secepat kilat!',
+    badgeBg: '#dc2626',
+    badgeText: '#fef08a',
+    rageGainMult: 1.25,
+    damageMult: 1.35,
+    hpStartRatio: 0.6,
+  },
+  element_overload: {
+    key: 'element_overload',
+    label: 'OVERLOAD ELEMEN',
+    shortTag: 'OVERLOAD',
+    description: 'Damage elemen & peluang CRIT melonjak +22%!',
+    badgeBg: '#7c3aed',
+    badgeText: '#f5d0fe',
+    rageGainMult: 1.2,
+    damageMult: 1.22,
+    hpStartRatio: 1,
+  },
+};
+
+const SPECIAL_ROUND_MODIFIERS: RoundModifierKey[] = [
+  'double_rage',
+  'sudden_death',
+  'element_overload',
+];
+
+export function pickNextRoundModifier(
+  roundsPlayed: number,
+  prev: RoundModifierKey,
+  rng: () => number = Math.random,
+): RoundModifierKey {
+  if (roundsPlayed <= 0) return 'normal';
+  const raw = Number.isFinite(rng()) ? Math.max(0, Math.min(0.9999, rng())) : 0;
+  // ~60% chance for an exciting special round modifier after round 1
+  if (raw < 0.4) return 'normal';
+  const pool = SPECIAL_ROUND_MODIFIERS.filter((m) => m !== prev);
+  const candidates = pool.length > 0 ? pool : SPECIAL_ROUND_MODIFIERS;
+  const idx = Math.floor(((raw - 0.4) / 0.6) * candidates.length);
+  return candidates[Math.min(candidates.length - 1, Math.max(0, idx))];
+}
+
+export interface ChampionBountyInfo {
+  active: boolean;
+  bountyPoints: number;
+  tierLabel: string;
+}
+
+export function computeChampionBounty(wins: number): ChampionBountyInfo {
+  const safeWins = Number.isFinite(wins) ? Math.max(0, Math.floor(wins)) : 0;
+  if (safeWins < 2) {
+    return { active: false, bountyPoints: 0, tierLabel: '' };
+  }
+  const bountyPoints = Math.min(40, 10 + (safeWins - 2) * 5);
+  const tierLabel =
+    safeWins >= 5 ? 'RAJA TAK TERKALAHKAN' : safeWins >= 3 ? 'RAJA ARENA' : 'JUARA BERTAHAN';
+  return { active: true, bountyPoints, tierLabel };
+}
+
+export const ARENA_EVENT_META: Record<
+  ArenaEventType,
+  {
+    type: ArenaEventType;
+    label: string;
+    subtitle: string;
+    accentColor: string;
+    duration: number;
+  }
+> = {
+  orb_rain: {
+    type: 'orb_rain',
+    label: 'HUJAN ORB BONUS!',
+    subtitle: 'Rebut Senzu, Rage & Ki!',
+    accentColor: '#34d399',
+    duration: 5.5,
+  },
+  meteor_storm: {
+    type: 'meteor_storm',
+    label: 'BADAI METEOR!',
+    subtitle: 'Hujan meteor menghantam arena!',
+    accentColor: '#f97316',
+    duration: 5.8,
+  },
+  ki_surge: {
+    type: 'ki_surge',
+    label: 'BADAI ENERGI KI!',
+    subtitle: 'Semua petarung +Rage deras!',
+    accentColor: '#facc15',
+    duration: 5.0,
+  },
+};
+
+const ALL_ARENA_EVENTS: ArenaEventType[] = ['orb_rain', 'meteor_storm', 'ki_surge'];
+
+export function pickRandomArenaEvent(
+  prev?: ArenaEventType | null,
+  rng: () => number = Math.random,
+): ArenaEventType {
+  const pool = prev ? ALL_ARENA_EVENTS.filter((e) => e !== prev) : ALL_ARENA_EVENTS;
+  const candidates = pool.length > 0 ? pool : ALL_ARENA_EVENTS;
+  const raw = Number.isFinite(rng()) ? Math.max(0, Math.min(0.9999, rng())) : 0;
+  return candidates[Math.floor(raw * candidates.length)];
+}
 
 export const DEFAULT_NAMES = [
   'Kairo',
@@ -382,6 +687,7 @@ export const FIGHTER_STYLES: Record<FighterStyleKey, FighterStyle> = {
 
 export const GIFT_ACTION_OPTIONS: Array<{ key: GiftActionKey; label: string }> = [
   { key: 'heal', label: '+250 HP' },
+  { key: 'assist', label: 'Bantuan Assist' },
   { key: 'powerup', label: 'Power Up' },
   { key: 'rush', label: 'Rush Combo' },
   { key: 'vanish', label: 'Z-Vanish' },
@@ -449,10 +755,15 @@ export const DEFAULT_STUDIO_SETTINGS: StudioSettings = {
   arenaMode: 'auto',
   fpsTarget: 60,
   likeGoalTarget: 100,
+  giftGoalTarget: 200,
   showChatFeed: true,
   bgmEnabled: true,
   announcerEnabled: true,
   autoBossRaid: true,
+  bossAutoInterval: BOSS_AUTO_INTERVAL,
+  fighterMaxHp: 1000,
+  adaptiveQuality: true,
+  autoCrowdEnabled: true,
   defaultP1Name: 'Kairo',
   defaultP2Name: 'Freya',
   giftMappings: DEFAULT_GIFT_MAPPINGS,
@@ -475,9 +786,9 @@ export function advanceFloorDamage(current: number, amount: number): number {
 
 export function computeTimeScale(koSlowMoTimer: number): number {
   if (!Number.isFinite(koSlowMoTimer) || koSlowMoTimer <= 0) return 1;
-  if (koSlowMoTimer > 0.25) return 0.22;
-  const t = 1 - koSlowMoTimer / 0.25;
-  return 0.22 + t * 0.78;
+  if (koSlowMoTimer > 0.35) return 0.18;
+  const t = 1 - koSlowMoTimer / 0.35;
+  return 0.18 + t * 0.82;
 }
 
 export const BOSS_RAID_CONFIG = {
@@ -961,6 +1272,9 @@ export function resolveGiftAction(
   if (clean === 'ultimate' || clean === 'ult') {
     return { action: 'ultimate', coins: 1000, label: 'Ultimate', target: 'auto' };
   }
+  if (clean === 'bantu' || clean === 'assist' || clean === 'bantuan') {
+    return { action: 'assist', coins: 15, label: 'Assist Strike', target: 'auto' };
+  }
   if (clean === 'clash') {
     return { action: 'clash', coins: 500, label: 'Beam Clash', target: 'auto' };
   }
@@ -974,10 +1288,15 @@ export type ChatCommandAction =
   | { kind: 'kiblast'; side: FighterSide | 'auto' }
   | { kind: 'rage'; side: FighterSide | 'auto' }
   | { kind: 'heal'; side: FighterSide | 'auto' }
+  | { kind: 'assist'; side: FighterSide | 'auto' }
   | { kind: 'ultimate'; side: FighterSide | 'auto' }
   | { kind: 'push'; side: FighterSide | 'auto' }
   | { kind: 'element'; style: FighterStyleKey; side: FighterSide | 'auto' }
+  | { kind: 'arena_vote'; theme: ArenaThemeKey }
   | { kind: 'flurry' }
+  | { kind: 'like' }
+  | { kind: 'event' }
+  | { kind: 'boss' }
   | { kind: 'none' };
 
 const ELEMENT_ALIAS_RULES: Array<{ style: FighterStyleKey; pattern: RegExp }> = [
@@ -998,65 +1317,216 @@ export function parseElementFromChat(text: string): FighterStyleKey | null {
   return null;
 }
 
+const ZERO_WIDTH_RE = /[\u200B-\u200D\uFEFF\u2060\u00AD]/g;
+const LEADING_NOISE_RE = /^[^a-z0-9]+/i;
+const TRAILING_NOISE_RE = /[^a-z0-9]+$/i;
+const FILLER_PREFIX_RE = /^(?:(?:@[a-z0-9_.]+\s+)|(?:(?:ayo|ayoo|ayok|yuk|yukk|hayuk|buruan|cepet|cepat|plis|pls|please|min|mimin|bang|bg|bro|kak|kk|gan|om|sis|woy|wei|hey|hei|dong|nih|lah|tolong(?=\s+(?:bantu|bantuin|bantuan|assist|asist|cover|support|heal|sembuh|obat|darah|ult|ulti|ultimate|gas|serang|hajar|tembak|marah|dorong|revive|bangkit)))\s+))+/i;
+
+function collapseElongatedToken(token: string): string {
+  // Collapse repeated digits (e.g. "1111" -> "1", "222" -> "2")
+  if (/^1{2,}$/.test(token)) return '1';
+  if (/^2{2,}$/.test(token)) return '2';
+
+  // Squash 3+ consecutive identical letters to 1 (e.g. "gassss" -> "gas", "healll" -> "heal")
+  let t = token.replace(/([a-z])\1{2,}/g, '$1');
+
+  // Map common Indonesian double-letter / vowel elongations to canonical tokens
+  if (/^g+a+s+$/.test(t) || /^g+a+s+z+$/.test(t) || t === 'gass') return 'gas';
+  if (/^g+a+s+k+e+u*n+$/.test(t)) return 'gaskeun';
+  if (/^h+e+a*l+$/.test(t) || /^h+i+e+l+$/.test(t)) return 'heal';
+  if (/^u+l+t+i*$/.test(t) || /^u+l+t+t+$/.test(t)) return t.endsWith('i') ? 'ulti' : 'ult';
+  if (/^u+l+t+i+m+a+t+e*$/.test(t)) return 'ultimate';
+  if (/^b+a+n+t+u+$/.test(t) || t === 'bntu') return 'bantu';
+  if (/^b+a+n+t+u+i+n+$/.test(t)) return 'bantuin';
+  if (/^a+s+i+s+t?$/.test(t) || t === 'assit' || t === 'asist') return 'assist';
+  if (/^s+a+t+u+$/.test(t)) return 'satu';
+  if (/^d+u+a+$/.test(t)) return 'dua';
+  if (/^a+y+o+$/.test(t)) return 'ayo';
+  return t;
+}
+
+export function normalizeChatCommandText(text: string): string {
+  let s = String(text || '');
+  if (!s) return '';
+
+  // Normalize fullwidth digits/letters & fancy TikTok fonts (e.g. "１", "𝐠𝐚𝐬")
+  try {
+    s = s.normalize('NFKC');
+  } catch {
+    // Fallback if runtime lacks NFKC
+  }
+
+  s = s
+    .replace(ZERO_WIDTH_RE, '')
+    .replace(/[\r\n\t]+/g, ' ')
+    .toLowerCase();
+
+  // Separate attached letter+1/2 suffixes like "gas1", "heal2", "ult1", "bantu2"
+  // while keeping numeric tokens like "100", "1k", "p1", "v1" intact
+  s = s.replace(/\b([a-z]{2,})([12])(?![0-9a-z])/g, '$1 $2');
+
+  // Remove punctuation noise between tokens (keep @ for leading mentions, digits, letters, decimals like 1.5)
+  s = s
+    .replace(/(\d)\.(\d)/g, '$1_DOT_$2')
+    .replace(/(\d)-(\d)/g, '$1_DASH_$2')
+    .replace(/[^a-z0-9@\s_]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  if (!s) return '';
+
+  // Collapse elongated letters token by token
+  s = s
+    .split(' ')
+    .map((tok) => (tok.startsWith('@') ? tok : collapseElongatedToken(tok)))
+    .join(' ');
+
+  // Strip leading mentions and polite hype words when followed by real content
+  s = s.replace(FILLER_PREFIX_RE, '').replace(LEADING_NOISE_RE, '').replace(TRAILING_NOISE_RE, '').trim();
+
+  return s.replace(/_DOT_/g, '.').replace(/_DASH_/g, '-');
+}
+
 function extractOptionalSide(text: string): FighterSide | 'auto' {
-  if (/(?:\b1\b|\bp1\b|\bkiri\b|\bleft\b|\bmerah\b)/i.test(text)) return 'p1';
-  if (/(?:\b2\b|\bp2\b|\bkanan\b|\bright\b|\bbiru\b)/i.test(text)) return 'p2';
+  if (/(?:\b(?:1|p1|p 1|satu|kiri|left|merah|tim 1|team 1|no 1|nomor 1)\b)/i.test(text)) {
+    return 'p1';
+  }
+  if (/(?:\b(?:2|p2|p 2|dua|kanan|right|biru|tim 2|team 2|no 2|nomor 2)\b)/i.test(text)) {
+    return 'p2';
+  }
   return 'auto';
 }
 
-export function parseChatCommand(text: string): ChatCommandAction {
-  const normalized = String(text || '').trim().toLowerCase();
-  if (!normalized) return { kind: 'none' };
+function stripLeadingSidePrefix(text: string): { stripped: string; side: FighterSide | null } {
+  const m1 = text.match(/^(?:(?:vote|pilih|tim|team|no|nomor)\s+)?(1|p1|p 1|satu|kiri|left|merah)\s+(.+)$/i);
+  if (m1) return { stripped: m1[2].trim(), side: 'p1' };
+  const m2 = text.match(/^(?:(?:vote|pilih|tim|team|no|nomor)\s+)?(2|p2|p 2|dua|kanan|right|biru)\s+(.+)$/i);
+  if (m2) return { stripped: m2[2].trim(), side: 'p2' };
+  return { stripped: text, side: null };
+}
 
-  if (/^(1|p1|kiri|left|vote\s*1|tim\s*1|team\s*1|pilih\s*1)\b/.test(normalized)) {
-    return { kind: 'vote', side: 'p1' };
+function parseActionOnly(
+  text: string,
+  forcedSide: FighterSide | null = null,
+): ChatCommandAction | null {
+  const sideFromText = extractOptionalSide(text);
+  const resolvedSide: FighterSide | 'auto' =
+    forcedSide && sideFromText === 'auto' ? forcedSide : sideFromText;
+
+  if (/^(?:dorong|push|tekan|maju)\b/.test(text)) {
+    return { kind: 'push', side: resolvedSide };
   }
-  if (/^(2|p2|kanan|right|vote\s*2|tim\s*2|team\s*2|pilih\s*2)\b/.test(normalized)) {
-    return { kind: 'vote', side: 'p2' };
-  }
-  if (/^[!]?(dorong|push|tekan|maju)\b/.test(normalized)) {
-    return { kind: 'push', side: extractOptionalSide(normalized) };
-  }
-  if (/^[!]?(elemen|element|ganti|pilih|mode)\s+/.test(normalized)) {
-    const style = parseElementFromChat(normalized);
+  if (/^(?:elemen|element|ganti|pilih|mode)\s+/.test(text)) {
+    const style = parseElementFromChat(text);
     if (style) {
-      return { kind: 'element', style, side: extractOptionalSide(normalized) };
+      return { kind: 'element', style, side: resolvedSide };
     }
   }
-  if (/^[!]?(join|ikut|antri|masuk|hadir|absen|main)\b/.test(normalized)) {
-    return { kind: 'join', side: extractOptionalSide(normalized) };
+  if (/^(?:join|ikut|antri|masuk|hadir|absen|main)\b/.test(text)) {
+    return { kind: 'join', side: resolvedSide };
   }
-  if (/^[!]?(marah|ngamuk|rage|super|amuk|ssj|berubah|emosi|murka|aura)\b/.test(normalized)) {
-    return { kind: 'rage', side: extractOptionalSide(normalized) };
+  if (/^(?:marah|ngamuk|rage|super|amuk|ssj|berubah|emosi|murka|aura)\b/.test(text)) {
+    return { kind: 'rage', side: resolvedSide };
   }
-  if (/^[!]?(ult|ulti|ultimate|pamungkas|jurus)\b/.test(normalized)) {
-    return { kind: 'ultimate', side: extractOptionalSide(normalized) };
+  if (/^(?:ult|ulti|ultimate|ultimat|ultimet|pamungkas|jurus|finisher|spesial|special|beam|kamehameha)\b/.test(text)) {
+    return { kind: 'ultimate', side: resolvedSide };
   }
-  if (/^[!]?(serang|attack|rush|hajar|gas|gaskeun|pukul|tinju|tendang|sikat|bantai|kombo|combo)\b/.test(normalized)) {
-    return { kind: 'attack', side: extractOptionalSide(normalized) };
+  if (/^(?:serang|attack|atk|rush|hajar|gas|gaskeun|gasken|gaspol|gz|pukul|tinju|tendang|sikat|bantai|kombo|combo)\b/.test(text)) {
+    return { kind: 'attack', side: resolvedSide };
   }
-  if (/^[!]?(ki|kiblast|tembak|blast|laser|bola)\b/.test(normalized)) {
-    return { kind: 'kiblast', side: extractOptionalSide(normalized) };
+  if (/^(?:ki|kiblast|tembak|blast|laser|bola)\b/.test(text)) {
+    return { kind: 'kiblast', side: resolvedSide };
   }
-  if (/^[!]?(heal|sembuh|senzu|obat|darah|isi|tolong)\b/.test(normalized)) {
-    return { kind: 'heal', side: extractOptionalSide(normalized) };
+  if (/^(?:bantu|bantuin|bantuan|assist|asist|asis|cover|kover|support|suport|supp|backup|tag)\b/.test(text)) {
+    return { kind: 'assist', side: resolvedSide };
   }
-  if (/^[!]?(clash|flurry|adu|duel|bentrok|tabrak)\b/.test(normalized)) {
+  if (/^(?:heal|heel|hel|hl|sembuh|senzu|obat|darah|hp|nyawa|isi|medkit|ramuan|pot|potion|recover|revive|bangkit|tolong)\b/.test(text)) {
+    return { kind: 'heal', side: resolvedSide };
+  }
+  if (/^(?:clash|flurry|adu|duel|bentrok|tabrak)\b/.test(text)) {
     return { kind: 'flurry' };
   }
-  const bareElement = normalized.match(/^[!]?([a-z]+)(?:\s+(?:1|2|p1|p2|kiri|kanan|left|right|merah|biru))?$/i);
+  if (/^(?:like|tap|love|suka|hati|semangat)\b/.test(text)) {
+    return { kind: 'like' };
+  }
+  if (/^(?:meteor|hujan|badai|event|bencana)\b/.test(text)) {
+    return { kind: 'event' };
+  }
+  if (/^(?:boss|raid|voidrax)\b/.test(text)) {
+    return { kind: 'boss' };
+  }
+  if (/^(?:arena\s+)?(?:ngarai|canyon)\b/.test(text)) {
+    return { kind: 'arena_vote', theme: 'canyon' };
+  }
+  if (/^(?:arena\s+)?(?:kuil|temple|dojo)\b/.test(text)) {
+    return { kind: 'arena_vote', theme: 'temple' };
+  }
+  if (/^(?:arena\s+)?(?:cyber|kota|neon|city)\b/.test(text)) {
+    return { kind: 'arena_vote', theme: 'cyber' };
+  }
+  if (/^(?:arena\s+)?(?:kawah|volcano|gunung|vulkanik)\b/.test(text)) {
+    return { kind: 'arena_vote', theme: 'volcano' };
+  }
+  const bareElement = text.match(/^([a-z]+)(?:\s+(?:1|2|p1|p 1|p2|p 2|satu|dua|kiri|kanan|left|right|merah|biru))?$/i);
   if (bareElement) {
     const style = parseElementFromChat(bareElement[1]);
     if (style) {
-      return { kind: 'element', style, side: extractOptionalSide(normalized) };
+      return { kind: 'element', style, side: resolvedSide };
     }
   }
+  return null;
+}
+
+export function parseChatCommand(text: string): ChatCommandAction {
+  const normalized = normalizeChatCommandText(text);
+  if (!normalized) return { kind: 'none' };
+
+  // Avoid false positives on standalone numbers/ratios like "100", "1.5", "1-2", "1 menit", "2 kali"
+  if (/^(?:1|2)(?:[.,-]\d+|k\b|rb\b|jt\b|\s*(?:vs|menit|jam|detik|dtk|kali|x|ronde|win)\b)/i.test(normalized)) {
+    return { kind: 'none' };
+  }
+
+  // If message starts with side token followed by an action (e.g. "1 gas", "2 ult", "tim 1 heal"),
+  // prioritize the action targeted to that side instead of discarding it as a plain vote!
+  const { stripped, side: leadingSide } = stripLeadingSidePrefix(normalized);
+  if (leadingSide) {
+    const prefixedAction = parseActionOnly(stripped, leadingSide);
+    if (prefixedAction) {
+      return prefixedAction;
+    }
+  }
+
+  // Explicit or pure vote commands ("1", "111", "🔥1", "satu", "p1", "tim 1", "vote 1", "pilih 1", "no 1")
+  if (/^(?:(?:vote|pilih|tim|team|no|nomor)\s+)?(?:1|p1|p 1|satu|kiri|left|merah)(?:\s+(?:gas|gaskeun|menang|win|dong|aja|yuk|pls|bang|kak|bos|semangat))?$/i.test(normalized)) {
+    // Wait: "1 gas" / "1 gaskeun" already matched above as attack!
+    return { kind: 'vote', side: 'p1' };
+  }
+  if (/^(?:(?:vote|pilih|tim|team|no|nomor)\s+)?(?:2|p2|p 2|dua|kanan|right|biru)(?:\s+(?:gas|gaskeun|menang|win|dong|aja|yuk|pls|bang|kak|bos|semangat))?$/i.test(normalized)) {
+    return { kind: 'vote', side: 'p2' };
+  }
+
+  // Direct action command ("gas", "gasss!", "heal 1", "ult 2", "bantuin 1", "🔥 gas 2")
+  const direct = parseActionOnly(normalized);
+  if (direct) return direct;
+
+  // Fallback for "1 go", "tim 1 dong", etc. starting strictly with explicit vote keyword
+  if (/^(?:vote|pilih|tim|team|no|nomor)\s+(?:1|p1|satu|kiri|merah)\b/i.test(normalized)) {
+    return { kind: 'vote', side: 'p1' };
+  }
+  if (/^(?:vote|pilih|tim|team|no|nomor)\s+(?:2|p2|dua|kanan|biru)\b/i.test(normalized)) {
+    return { kind: 'vote', side: 'p2' };
+  }
+
   return { kind: 'none' };
 }
 
 export function parseTeamVoteFromChat(text: string): FighterSide | null {
   const parsed = parseChatCommand(text);
-  return parsed.kind === 'vote' ? parsed.side : null;
+  if (parsed.kind === 'vote') return parsed.side;
+  if ('side' in parsed && (parsed.side === 'p1' || parsed.side === 'p2')) {
+    return parsed.side;
+  }
+  return null;
 }
 
 export function advanceChatHype(
@@ -1094,6 +1564,21 @@ export function isFighterEnraged(f: { powerTimer: number; state: FighterState })
   );
 }
 
+const STYLES_WITH_SUPER_UPPERCUT = new Set<FighterStyleKey>(['emerald', 'crimson', 'amber']);
+
+export function resolveSuperSpritePose(
+  styleKey: FighterStyleKey,
+  pose: SpritePoseKey,
+): SpritePoseKey {
+  if (pose === 'punch_l') return 'attack';
+  if (pose === 'kick_l') return 'kick';
+  if (pose === 'walk' || pose === 'jump') return 'idle';
+  if (pose === 'uppercut') {
+    return STYLES_WITH_SUPER_UPPERCUT.has(styleKey) ? 'uppercut' : 'attack';
+  }
+  return pose;
+}
+
 export function advanceLikeGoal(
   state: LikeGoalState,
   addedLikes: number,
@@ -1128,8 +1613,14 @@ export function resolveBeamWinner(ratio: number): FighterSide {
   return ratio >= 0.5 ? 'p1' : 'p2';
 }
 
-export function computeDamage(base: number, isPowered: boolean, isCrit: boolean): number {
-  const mult = (isPowered ? 1.4 : 1) * (isCrit ? 1.2 : 1);
+export function computeDamage(
+  base: number,
+  isPowered: boolean,
+  isCrit: boolean,
+  styleMult = 1,
+): number {
+  const safeStyle = Number.isFinite(styleMult) && styleMult > 0 ? styleMult : 1;
+  const mult = (isPowered ? 1.4 : 1) * (isCrit ? 1.2 : 1) * safeStyle;
   return Math.max(1, Math.round(base * mult));
 }
 
@@ -1140,27 +1631,55 @@ export function clampDt(rawDt: number): number {
 
 export function parseIncomingEvent(raw: unknown): IncomingEvent | null {
   if (!raw || typeof raw !== 'object') return null;
-  const payload = raw as Record<string, unknown>;
-  const type = String(payload.type || '').toLowerCase();
-  const user = sanitizeViewerName(payload.user ?? 'Viewer', 12) || 'Viewer';
+  const root = raw as Record<string, unknown>;
+  const nested =
+    root.data && typeof root.data === 'object' ? (root.data as Record<string, unknown>) : null;
+  const payload = nested ?? root;
+  const type = String(root.type || root.event || '').toLowerCase();
+  const userObj =
+    payload.user && typeof payload.user === 'object'
+      ? (payload.user as Record<string, unknown>)
+      : null;
+  const rawUser =
+    payload.user && typeof payload.user === 'string'
+      ? payload.user
+      : payload.nickname ??
+        payload.uniqueId ??
+        userObj?.nickname ??
+        userObj?.uniqueId ??
+        root.user ??
+        'Viewer';
+  const user = sanitizeViewerName(rawUser, 12) || 'Viewer';
 
-  if (type === 'join') {
+  if (type === 'join' || type === 'member' || type === 'follow') {
     return { type: 'join', user };
   }
-  if (type === 'chat') {
-    const text = String(payload.text || '').replace(/[\r\n\t]+/g, ' ').trim().slice(0, 32);
+  if (type === 'chat' || type === 'comment') {
+    const text = String(payload.text ?? payload.comment ?? payload.content ?? payload.message ?? '')
+      .replace(/[\u200B-\u200D\uFEFF\u2060\r\n\t]+/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, 80);
     if (!text) return null;
     return { type: 'chat', user, text };
   }
   if (type === 'like') {
-    const count = Math.max(1, Math.min(500, Math.round(Number(payload.count ?? 1) || 1)));
+    const count = Math.max(
+      1,
+      Math.min(500, Math.round(Number(payload.count ?? payload.likeCount ?? 1) || 1)),
+    );
     return { type: 'like', user, count };
   }
   if (type === 'gift') {
-    const gift = String(payload.gift || '').trim().toLowerCase().slice(0, 24);
+    const gift = String(payload.gift ?? payload.giftName ?? payload.name ?? '')
+      .trim()
+      .toLowerCase()
+      .slice(0, 24);
     if (!gift) return null;
-    const coins = Math.max(1, Math.round(Number(payload.coins ?? 1) || 1));
-    const rawTarget = String(payload.target || '').toLowerCase();
+    const perUnit = Math.max(1, Number(payload.coins ?? payload.diamondCount ?? 1) || 1);
+    const repeatCount = Math.max(1, Math.round(Number(payload.repeatCount ?? 1) || 1));
+    const coins = Math.max(1, Math.round(perUnit * (payload.coins !== undefined ? 1 : repeatCount)));
+    const rawTarget = String(payload.target ?? root.target ?? '').toLowerCase();
     const target: FighterSide | undefined =
       rawTarget === 'p1' ? 'p1' : rawTarget === 'p2' ? 'p2' : undefined;
     return { type: 'gift', user, gift, coins, target };
@@ -1329,7 +1848,7 @@ export function layoutNameplates(input: NameplateLayoutInput): NameplateLayoutRe
       return { badgeX: selfX, badgeY: selfY, showBadge: false };
     }
     const rawBx = selfSide === 'p1' ? selfX - 18 : selfX + pw + 18;
-    const badgeX = Math.max(20, Math.min(input.stageW - 20, rawBx));
+    const badgeX = Math.max(25, Math.min(input.stageW - 25, rawBx));
     const badgeY = selfY + 26;
     const bLeft = badgeX - 16;
     const bTop = badgeY - 16;
@@ -1350,3 +1869,694 @@ export function layoutNameplates(input: NameplateLayoutInput): NameplateLayoutRe
     p2: { x: x2, y: y2, w: pw, h: ph, ...b2 },
   };
 }
+
+export function clampParticleCount(
+  requested: number,
+  qualityScale: number,
+  currentCount: number,
+  maxBudget: number,
+): number {
+  if (!Number.isFinite(requested) || requested <= 0) return 0;
+  const remaining = Math.max(0, Math.floor(maxBudget - currentCount));
+  if (remaining <= 0) return 0;
+  const safeScale = Number.isFinite(qualityScale) ? Math.max(0.25, Math.min(1, qualityScale)) : 1;
+  const scaled = Math.max(1, Math.round(requested * safeScale));
+  return Math.min(remaining, scaled);
+}
+
+export function shouldThrottleSfx(
+  lastPlayedMs: number,
+  nowMs: number,
+  cooldownMs: number,
+): boolean {
+  if (!Number.isFinite(cooldownMs) || cooldownMs <= 0) return false;
+  if (!Number.isFinite(lastPlayedMs) || lastPlayedMs <= 0) return false;
+  if (!Number.isFinite(nowMs)) return false;
+  return nowMs - lastPlayedMs < cooldownMs;
+}
+
+export function computeHudSignature(hud: HudSnapshot): string {
+  const notifsSig = hud.notifs.map((n) => `${n.id}:${n.text}`).join(',');
+  const chatSig = hud.chatLogs.map((c) => `${c.id}`).join(',');
+  const lbSig = hud.leaderboard.map((l) => `${l.name}:${l.wins}:${l.rankLabel || ''}`).join(',');
+  const gifterSig = hud.topGifters.map((g) => `${g.name}:${g.coins}:${g.gifts}`).join(',');
+  const bossSig = hud.bossRaid
+    ? [
+        hud.bossRaid.active ? 1 : 0,
+        hud.bossRaid.hp,
+        hud.bossRaid.maxHp,
+        hud.bossRaid.phase,
+        hud.bossRaid.timer,
+        hud.bossRaid.victory ? 1 : 0,
+        hud.bossRaid.defeated ? 1 : 0,
+        hud.bossRaid.mvpName || '',
+        hud.bossRaid.mvpDamage,
+        hud.bossRaid.activeSkillLabel || '',
+        (hud.bossRaid.phaseTransitionTimer || 0) > 0 ? 1 : 0,
+        hud.bossRaid.topRaiders.map((r) => `${r.name}:${r.damage}`).join(','),
+      ].join('|')
+    : '0';
+
+  const bountySig = hud.championBounty
+    ? `${hud.championBounty.side}:${hud.championBounty.name}:${hud.championBounty.wins}:${hud.championBounty.bountyPoints}`
+    : '0';
+  const eventSig = hud.arenaEvent
+    ? `${hud.arenaEvent.type}:${hud.arenaEvent.remaining}`
+    : '0';
+  const cutinSig = hud.transformCutin
+    ? `${hud.transformCutin.side}:${hud.transformCutin.styleKey}:${hud.transformCutin.fighterName}`
+    : '0';
+
+  const recapSig = hud.roundRecap
+    ? `${hud.roundRecap.winnerName}:${hud.roundRecap.mvpName}:${hud.roundRecap.topDamagerName}:${hud.roundRecap.topDamagerValue}:${hud.roundRecap.topGifterName || ''}:${hud.roundRecap.topGifterCoins}:${hud.roundRecap.topSupporterName || ''}:${hud.roundRecap.topSupporterCount || 0}`
+    : '0';
+  const arenaVoteSig = hud.arenaVotes
+    ? ALL_ARENA_THEMES.map((t) => `${t}:${hud.arenaVotes?.[t] || 0}`).join(',')
+    : '';
+  const supporterSig = hud.topSupporters
+    .map((s) => `${s.name}:${s.count}:${s.roleLabel || ''}`)
+    .join(',');
+  const tourneySig = hud.tournament
+    ? `${hud.tournament.active ? 1 : 0}:${hud.tournament.size}:${hud.tournament.round}:${hud.tournament.matchIndex}:${hud.tournament.champion || ''}`
+    : '0';
+  const returningSig = hud.returningBanner
+    ? `${hud.returningBanner.id}:${hud.returningBanner.name}:${hud.returningBanner.visits}`
+    : '0';
+
+  return [
+    hud.p1Name,
+    hud.p2Name,
+    hud.p1Style,
+    hud.p2Style,
+    hud.p1Hp,
+    hud.p2Hp,
+    hud.p1MaxHp,
+    hud.p2MaxHp,
+    hud.p1Rage,
+    hud.p2Rage,
+    hud.p1Super ? 1 : 0,
+    hud.p2Super ? 1 : 0,
+    hud.p1Combo,
+    hud.p2Combo,
+    hud.p1Wins,
+    hud.p2Wins,
+    hud.arenaTheme,
+    arenaVoteSig,
+    hud.floorDamage,
+    hud.roundsToNextBoss ?? '',
+    hud.roundModifier,
+    hud.koFinisherActive ? 1 : 0,
+    hud.autoCrowdIdleActive ? 1 : 0,
+    hud.winnerText || '',
+    hud.beamActive ? 1 : 0,
+    hud.beamPhase,
+    Math.round(hud.beamRatio * 100),
+    hud.flurryActive ? 1 : 0,
+    hud.ultimateActive ? 1 : 0,
+    hud.ultimateLabel || '',
+    hud.votes.p1,
+    hud.votes.p2,
+    hud.likeGoal.current,
+    hud.likeGoal.target,
+    hud.likeGoal.combosTriggered,
+    hud.giftGoal.current,
+    hud.giftGoal.target,
+    hud.giftGoal.milestonesTriggered,
+    hud.chatHype.current,
+    hud.chatHype.target,
+    hud.chatHype.burstsTriggered,
+    hud.spotlight ? `${hud.spotlight.id}:${hud.spotlight.coins}` : '0',
+    hud.commanderWelcome ? `${hud.commanderWelcome.id}` : '0',
+    returningSig,
+    tourneySig,
+    cutinSig,
+    bountySig,
+    eventSig,
+    recapSig,
+    bossSig,
+    hud.queue.join(','),
+    lbSig,
+    gifterSig,
+    supporterSig,
+    notifsSig,
+    chatSig,
+  ].join('~');
+}
+
+export function advanceGiftGoal(
+  state: GiftGoalState,
+  addedCoins: number,
+): { next: GiftGoalState; triggered: boolean } {
+  const safeAdd = Math.max(0, Math.round(Number.isFinite(addedCoins) ? addedCoins : 0));
+  const target = sanitizeGiftGoalTarget(state.target || 200);
+  let total = state.current + safeAdd;
+  let milestones = state.milestonesTriggered;
+  let triggered = false;
+  while (total >= target) {
+    total -= target;
+    milestones += 1;
+    triggered = true;
+  }
+  return {
+    next: { current: total, target, milestonesTriggered: milestones },
+    triggered,
+  };
+}
+
+export function evaluateAssistNeed(
+  selfHp: number,
+  selfMaxHp: number,
+  oppHp: number,
+  oppMaxHp: number,
+): { urgent: boolean; healAmount: number; damageAmount: number; rageBonus: number } {
+  const sMax = Math.max(1, selfMaxHp);
+  const oMax = Math.max(1, oppMaxHp);
+  const selfRatio = Math.max(0, Math.min(1, selfHp / sMax));
+  const oppRatio = Math.max(0, Math.min(1, oppHp / oMax));
+  const urgent = selfRatio <= 0.55 || oppRatio - selfRatio >= 0.15;
+  if (urgent) {
+    return { urgent: true, healAmount: 115, damageAmount: 95, rageBonus: 20 };
+  }
+  return { urgent: false, healAmount: 35, damageAmount: 42, rageBonus: 10 };
+}
+
+export function recordRoundDamage(
+  entries: Record<string, RoundDamageEntry>,
+  rawName: string,
+  damage: number,
+  side: FighterSide,
+): Record<string, RoundDamageEntry> {
+  const clean = sanitizeViewerName(rawName, 12) || 'Penonton';
+  const key = clean.toLowerCase();
+  const safeDmg = Math.max(0, Math.round(Number.isFinite(damage) ? damage : 0));
+  if (safeDmg <= 0) return entries;
+  const prev = entries[key] || { name: clean, damage: 0, actions: 0, side };
+  return {
+    ...entries,
+    [key]: {
+      name: prev.name || clean,
+      damage: prev.damage + safeDmg,
+      actions: prev.actions + 1,
+      side,
+    },
+  };
+}
+
+export function buildRoundRecap(input: {
+  winnerName: string;
+  winnerSide: FighterSide;
+  winnerWins: number;
+  fighterDamage: { p1: number; p2: number };
+  p1Name: string;
+  p2Name: string;
+  viewerDamage: Record<string, RoundDamageEntry>;
+  roundGifters: GifterEntry[];
+  overallGifters: GifterEntry[];
+  chatCounts?: Record<string, { name: string; count: number }>;
+}): RoundRecapInfo {
+  const viewerList = Object.values(input.viewerDamage)
+    .filter((v) => v && v.damage > 0)
+    .sort((a, b) => b.damage - a.damage || b.actions - a.actions || a.name.localeCompare(b.name));
+
+  const topViewer = viewerList[0] || null;
+  const winningSideSupporter =
+    viewerList.find((v) => v.side === input.winnerSide) || topViewer;
+
+  const p1Dmg = Math.max(0, Math.round(input.fighterDamage.p1));
+  const p2Dmg = Math.max(0, Math.round(input.fighterDamage.p2));
+  const topFighterName = p1Dmg >= p2Dmg ? input.p1Name : input.p2Name;
+  const topFighterValue = Math.max(p1Dmg, p2Dmg);
+
+  const topDamagerName = topViewer ? topViewer.name : topFighterName;
+  const topDamagerValue = topViewer ? topViewer.damage : topFighterValue;
+
+  const topRoundGifter = getTopGifters(input.roundGifters, 1)[0] || null;
+  const topOverallGifter = getTopGifters(input.overallGifters, 1)[0] || null;
+  const activeGifter = topRoundGifter || topOverallGifter;
+
+  const supporterList = input.chatCounts
+    ? Object.values(input.chatCounts)
+        .filter((s) => s && s.count > 0)
+        .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name))
+    : [];
+  const topSupporter = supporterList[0] || null;
+
+  const mvpName = winningSideSupporter ? winningSideSupporter.name : input.winnerName;
+  const mvpDetail = winningSideSupporter
+    ? `${winningSideSupporter.damage.toLocaleString()} DMG · ${winningSideSupporter.actions} Aksi`
+    : `${input.winnerWins} Win · ${Math.max(p1Dmg, p2Dmg).toLocaleString()} DMG`;
+
+  return {
+    winnerName: input.winnerName,
+    winnerSide: input.winnerSide,
+    winnerWins: input.winnerWins,
+    mvpName,
+    mvpDetail,
+    topDamagerName,
+    topDamagerValue,
+    topGifterName: activeGifter ? activeGifter.name : null,
+    topGifterCoins: activeGifter ? activeGifter.coins : 0,
+    topSupporterName: topSupporter ? topSupporter.name : null,
+    topSupporterCount: topSupporter ? topSupporter.count : 0,
+  };
+}
+
+const AUTO_CROWD_USERS = [
+  'Bima',
+  'Sari',
+  'Dika',
+  'Nadia',
+  'Rafi',
+  'Tania',
+  'Yoga',
+  'Putri',
+  'Fajar',
+  'Kiki',
+];
+
+export function pickAutoCrowdMessage(ctx: {
+  p1HpRatio: number;
+  p2HpRatio: number;
+  beamActive: boolean;
+  bossActive: boolean;
+  rng?: () => number;
+}): { user: string; text: string } {
+  const rand = ctx.rng || Math.random;
+  const r1 = Math.max(0, Math.min(0.9999, Number(rand()) || 0));
+  const r2 = Math.max(0, Math.min(0.9999, Number(rand()) || 0));
+  const user = AUTO_CROWD_USERS[Math.floor(r1 * AUTO_CROWD_USERS.length)];
+
+  if (ctx.bossActive) {
+    const cmds = ['gas', 'tembak', 'bantu', 'ult', 'heal', 'api'];
+    return { user, text: cmds[Math.floor(r2 * cmds.length)] };
+  }
+  if (ctx.beamActive) {
+    const side = r2 < 0.5 ? '1' : '2';
+    return { user, text: r1 < 0.5 ? `dorong ${side}` : side };
+  }
+  if (ctx.p1HpRatio <= 0.48 && ctx.p1HpRatio < ctx.p2HpRatio - 0.08) {
+    return { user, text: r2 < 0.65 ? 'bantu 1' : 'heal 1' };
+  }
+  if (ctx.p2HpRatio <= 0.48 && ctx.p2HpRatio < ctx.p1HpRatio - 0.08) {
+    return { user, text: r2 < 0.65 ? 'bantu 2' : 'heal 2' };
+  }
+  const general = ['gas', '1', '2', 'marah', 'tembak', 'api', 'es', 'petir', 'bantu', 'ikut'];
+  return { user, text: general[Math.floor(r2 * general.length)] };
+}
+
+/**
+ * Caps canvas devicePixelRatio cleanly for mobile GPUs and adaptive load.
+ * Prevents 3x DPR Android/iOS screens from stalling the 2D canvas compositor.
+ */
+export function computeOptimalDpr(
+  rawDpr: number,
+  isMobile: boolean,
+  adaptiveQuality: boolean,
+  avgFrameMs: number,
+): number {
+  const safeRaw = Number.isFinite(rawDpr) && rawDpr > 0 ? rawDpr : 1;
+  const baseCap = isMobile ? 1.5 : 2;
+  let dpr = Math.min(safeRaw, baseCap);
+  if (adaptiveQuality && avgFrameMs > 28) {
+    dpr = Math.min(dpr, isMobile ? 1.15 : 1.5);
+  }
+  return Math.max(1, Number(dpr.toFixed(2)));
+}
+
+/**
+ * Returns true when a Web AudioContext state requires resume().
+ * Includes iOS Safari's 'interrupted' state after phone calls, locks, or tab switches.
+ */
+export function shouldResumeAudioContext(state: string | null | undefined): boolean {
+  return state === 'suspended' || state === 'interrupted';
+}
+
+export type AnnouncerCue =
+  | 'boss_incoming'
+  | 'boss_defeated'
+  | 'raid_failed'
+  | 'ko'
+  | 'beam_clash'
+  | 'ultimate'
+  | 'super';
+
+/**
+ * Formats announcer speech so winner cues clearly announce victory
+ * (never sounding like the winner got knocked out).
+ */
+export function formatAnnouncerLine(cue: AnnouncerCue, label?: string): string {
+  const cleanLabel = sanitizeViewerName(label || '', 24);
+  switch (cue) {
+    case 'boss_incoming':
+      return 'Warning! Raid Boss Voidrax appears!';
+    case 'boss_defeated':
+      return `Raid cleared! Victory to ${cleanLabel || 'Raiders'}!`;
+    case 'raid_failed':
+      return 'Raid failed! Voidrax wins!';
+    case 'ko':
+      return cleanLabel ? `K.O.! ${cleanLabel} wins!` : 'K.O.!';
+    case 'beam_clash':
+      return 'Beam Clash! Push!';
+    case 'ultimate':
+      return `${cleanLabel || 'Ultimate'}!`;
+    case 'super':
+      return `${cleanLabel || 'Super'} Awakening!`;
+  }
+}
+
+/**
+ * Priority score so lower-tier move cues never cut off KO or Boss outcome speech.
+ */
+export function getAnnouncerPriority(cue: AnnouncerCue): number {
+  switch (cue) {
+    case 'ko':
+    case 'boss_defeated':
+    case 'raid_failed':
+      return 3;
+    case 'boss_incoming':
+      return 2;
+    case 'beam_clash':
+    case 'ultimate':
+    case 'super':
+      return 1;
+  }
+}
+
+export interface ElementalReaction {
+  id: string;
+  label: string;
+  color: string;
+  damage: number;
+  heal: number;
+  rageDelta: number;
+}
+
+const ELEMENTAL_REACTIONS: Record<string, ElementalReaction> = {
+  'azure+solar': {
+    id: 'steam_burst',
+    label: 'STEAM BURST!',
+    color: '#bae6fd',
+    damage: 95,
+    heal: 0,
+    rageDelta: 22,
+  },
+  'emerald+solar': {
+    id: 'inferno',
+    label: 'INFERNO!',
+    color: '#fb923c',
+    damage: 120,
+    heal: 0,
+    rageDelta: 26,
+  },
+  'amber+azure': {
+    id: 'superconduct',
+    label: 'SUPERCONDUCT!',
+    color: '#38bdf8',
+    damage: 105,
+    heal: 0,
+    rageDelta: 20,
+  },
+  'azure+crimson': {
+    id: 'thermal_shock',
+    label: 'THERMAL SHOCK!',
+    color: '#f43f5e',
+    damage: 115,
+    heal: 0,
+    rageDelta: 24,
+  },
+  'amber+violet': {
+    id: 'void_storm',
+    label: 'VOID STORM!',
+    color: '#c084fc',
+    damage: 125,
+    heal: 0,
+    rageDelta: 28,
+  },
+  'crimson+emerald': {
+    id: 'fire_tornado',
+    label: 'FIRE TORNADO!',
+    color: '#facc15',
+    damage: 110,
+    heal: 25,
+    rageDelta: 22,
+  },
+};
+
+export function detectElementalReaction(
+  prevStyle: FighterStyleKey | null | undefined,
+  nextStyle: FighterStyleKey,
+): ElementalReaction | null {
+  if (!prevStyle || prevStyle === nextStyle) return null;
+  const pair = [prevStyle, nextStyle].sort().join('+');
+  return ELEMENTAL_REACTIONS[pair] || null;
+}
+
+export interface TeamChatBurstState {
+  p1: number[];
+  p2: number[];
+  lastTriggeredAt: Record<FighterSide, number>;
+}
+
+export function createTeamChatBurstState(): TeamChatBurstState {
+  return { p1: [], p2: [], lastTriggeredAt: { p1: 0, p2: 0 } };
+}
+
+export function recordTeamChatBurst(
+  state: TeamChatBurstState,
+  side: FighterSide,
+  now: number,
+  windowMs = 6000,
+  threshold = 5,
+  cooldownMs = 5000,
+): { next: TeamChatBurstState; triggered: boolean; count: number } {
+  const cutoff = now - windowMs;
+  const p1 = state.p1.filter((t) => t >= cutoff);
+  const p2 = state.p2.filter((t) => t >= cutoff);
+  const target = side === 'p1' ? [...p1, now] : [...p2, now];
+
+  const lastAt = state.lastTriggeredAt[side] || 0;
+  const canTrigger = target.length >= threshold && now - lastAt >= cooldownMs;
+  const nextTimestamps = canTrigger ? [] : target;
+
+  return {
+    next: {
+      p1: side === 'p1' ? nextTimestamps : p1,
+      p2: side === 'p2' ? nextTimestamps : p2,
+      lastTriggeredAt: canTrigger
+        ? { ...state.lastTriggeredAt, [side]: now }
+        : { ...state.lastTriggeredAt },
+    },
+    triggered: canTrigger,
+    count: target.length,
+  };
+}
+
+export function pickWinningArenaVote(
+  votes: Partial<Record<ArenaThemeKey, number>>,
+  fallback: ArenaThemeKey,
+): ArenaThemeKey {
+  let bestTheme: ArenaThemeKey | null = null;
+  let bestCount = 0;
+  for (const theme of ALL_ARENA_THEMES) {
+    const count = Math.max(0, Math.round(votes[theme] || 0));
+    if (count > bestCount) {
+      bestCount = count;
+      bestTheme = theme;
+    }
+  }
+  return bestTheme || fallback;
+}
+
+export interface ViewerActionCounts {
+  heal: number;
+  kiblast: number;
+  assist: number;
+  boss: number;
+}
+
+export function computeViewerTitle(
+  counts: Partial<ViewerActionCounts> | undefined,
+): { label: string; color: string } | null {
+  if (!counts) return null;
+  const candidates: Array<{ key: keyof ViewerActionCounts; count: number; label: string; color: string }> = [
+    { key: 'heal', count: counts.heal || 0, label: 'HEALER', color: '#34d399' },
+    { key: 'kiblast', count: counts.kiblast || 0, label: 'SNIPER KI', color: '#38bdf8' },
+    { key: 'assist', count: counts.assist || 0, label: 'RAJA ASSIST', color: '#22d3ee' },
+    { key: 'boss', count: counts.boss || 0, label: 'PEMBURU BOSS', color: '#fb7185' },
+  ];
+  candidates.sort((a, b) => b.count - a.count);
+  const top = candidates[0];
+  if (!top || top.count < 2) return null;
+  return { label: top.label, color: top.color };
+}
+
+export function isSpamBlocked(lastAt: number | undefined, now: number, cooldownMs = 1200): boolean {
+  if (!lastAt || lastAt <= 0) return false;
+  return now - lastAt < cooldownMs;
+}
+
+export function resolveChatSpamCooldownMs(
+  prevKind: string | undefined,
+  nextKind: string,
+): number {
+  if (!prevKind || nextKind === 'none') return 0;
+  // Same repeated command gets stricter throttle; switching actions (e.g. "1" -> "gas") stays snappy
+  if (prevKind === nextKind) return 1100;
+  return 550;
+}
+
+const BLOCKED_CHAT_PATTERNS: RegExp[] = [
+  /\b(?:jancok|anjing|bangsat|kontol|memek|ngentot|goblok|tolol|babi|tai)\b/i,
+  /(?:https?:\/\/|www\.|bit\.ly|t\.me\/|discord\.gg)/i,
+  /\b(?:slot\s*gacor|judol|maxwin|zeus\s*slot|deposit\s*pulsa)\b/i,
+];
+
+export function isChatMessageClean(text: string): boolean {
+  const clean = String(text || '').trim();
+  if (!clean) return false;
+  return !BLOCKED_CHAT_PATTERNS.some((re) => re.test(clean));
+}
+
+export function getTopSupporters(
+  counts: Record<string, { name: string; count: number }>,
+  limit = 3,
+): SupporterEntry[] {
+  return Object.values(counts)
+    .filter((entry) => entry && entry.name && entry.count > 0)
+    .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name))
+    .slice(0, Math.max(1, limit))
+    .map((entry) => ({ name: entry.name, count: entry.count }));
+}
+
+export function registerReturningViewer(
+  registry: Record<string, ReturningViewerProfile>,
+  rawName: string,
+  now: number,
+  returnGapMs = 15 * 60 * 1000,
+): {
+  next: Record<string, ReturningViewerProfile>;
+  isReturning: boolean;
+  profile: ReturningViewerProfile;
+} {
+  const cleanName = sanitizeViewerName(rawName, 12) || 'Penonton';
+  const key = cleanName.toLowerCase();
+  const prev = registry[key];
+  const isReturning = Boolean(prev && prev.lastSeenAt > 0 && now - prev.lastSeenAt >= returnGapMs);
+  const profile: ReturningViewerProfile = prev
+    ? {
+        name: cleanName,
+        visits: isReturning ? prev.visits + 1 : prev.visits,
+        lastSeenAt: now,
+        totalChats: prev.totalChats + 1,
+      }
+    : {
+        name: cleanName,
+        visits: 1,
+        lastSeenAt: now,
+        totalChats: 1,
+      };
+  return {
+    next: { ...registry, [key]: profile },
+    isReturning,
+    profile,
+  };
+}
+
+export function createTournamentBracket(
+  entrants: string[],
+  size: TournamentSize,
+): TournamentState {
+  const pool: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of entrants) {
+    const clean = sanitizeViewerName(raw, 12);
+    if (!clean) continue;
+    const key = clean.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    pool.push(clean);
+    if (pool.length >= size) break;
+  }
+  const fillers = ['Kairo', 'Freya', 'Sora', 'Ruby', 'Zane', 'Nia', 'Leo', 'Hana'];
+  for (const f of fillers) {
+    if (pool.length >= size) break;
+    if (!seen.has(f.toLowerCase())) {
+      seen.add(f.toLowerCase());
+      pool.push(f);
+    }
+  }
+  const matches: TournamentMatch[] = [];
+  for (let i = 0; i < size; i += 2) {
+    matches.push({ p1: pool[i] || `P${i + 1}`, p2: pool[i + 1] || `P${i + 2}` });
+  }
+  return {
+    active: true,
+    size,
+    round: 1,
+    maxRounds: size === 8 ? 3 : 2,
+    matchIndex: 0,
+    matches,
+    winners: [],
+    champion: null,
+  };
+}
+
+export function getCurrentTournamentMatch(state: TournamentState | null): TournamentMatch | null {
+  if (!state || !state.active) return null;
+  return state.matches[state.matchIndex] || null;
+}
+
+export function advanceTournamentWinner(
+  state: TournamentState,
+  winnerName: string,
+): { next: TournamentState; champion: string | null } {
+  const cleanWinner = sanitizeViewerName(winnerName, 12) || state.matches[state.matchIndex]?.p1 || 'Juara';
+  const matches = state.matches.map((m, idx) =>
+    idx === state.matchIndex ? { ...m, winner: cleanWinner } : m,
+  );
+  const winners = [...state.winners, cleanWinner];
+  const nextIndex = state.matchIndex + 1;
+
+  if (nextIndex < matches.length) {
+    return {
+      next: { ...state, matches, winners, matchIndex: nextIndex },
+      champion: null,
+    };
+  }
+
+  if (winners.length <= 1) {
+    return {
+      next: { ...state, active: false, matches, winners, champion: cleanWinner },
+      champion: cleanWinner,
+    };
+  }
+
+  const nextMatches: TournamentMatch[] = [];
+  for (let i = 0; i < winners.length; i += 2) {
+    nextMatches.push({
+      p1: winners[i],
+      p2: winners[i + 1] || winners[0],
+    });
+  }
+  return {
+    next: {
+      ...state,
+      round: state.round + 1,
+      matchIndex: 0,
+      matches: nextMatches,
+      winners: [],
+      champion: null,
+    },
+    champion: null,
+  };
+}
+
+export function formatTournamentRoundLabel(round: number, maxRounds: number): string {
+  const remainingRounds = maxRounds - round;
+  if (remainingRounds <= 0) return 'FINAL';
+  if (remainingRounds === 1) return 'SEMIFINAL';
+  return 'BABAK 8 BESAR';
+}
+
+
+

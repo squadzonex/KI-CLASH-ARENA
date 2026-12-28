@@ -1,14 +1,18 @@
 import { AudioFX } from './audio';
 import { renderArena } from './renderer';
+import { clearSpriteCaches as clearOffscreenSpriteCaches, prefetchSuperSprites } from './sprites';
 import {
   ALL_STYLE_KEYS,
+  ARENA_EVENT_META,
   ARENA_META,
   BOSS_ATTACK_META,
   BOSS_PHASE_META,
   BOSS_RAID_CONFIG,
   DEFAULT_NAMES,
   DEFAULT_STUDIO_SETTINGS,
+  ELEMENT_PERKS,
   FIGHTER_STYLES,
+  ROUND_MODIFIER_META,
   STUDIO_PRESETS,
   STYLE_DISPLAY_NAMES,
   SUPER_FORMS,
@@ -16,47 +20,87 @@ import {
   addChallengerToQueue,
   advanceChatHype,
   advanceFloorDamage,
+  advanceGiftGoal,
   advanceLikeGoal,
+  advanceTournamentWinner,
+  awardViewerPoints,
+  buildRoundRecap,
   clampDt,
+  clampParticleCount,
   clampRage,
   computeBossPhase,
+  computeChampionBounty,
   computeDamage,
+  computeHudSignature,
+  computeOptimalDpr,
+  computeRoundsUntilBoss,
   computeTimeScale,
+  computeViewerTitle,
+  createTeamChatBurstState,
+  createTournamentBracket,
+  detectElementalReaction,
   ensureQueueSize,
+  evaluateAssistNeed,
+  formatTournamentRoundLabel,
+  getCurrentTournamentMatch,
   getTopGifters,
   getTopLeaderboard,
+  getTopSupporters,
+  getViewerRank,
   initBossRaidState,
+  isChatMessageClean,
   isFighterEnraged,
+  isSpamBlocked,
   isTopGifter,
   parseChatCommand,
   parseIncomingEvent,
+  pickAutoCrowdMessage,
   pickHueShiftForViewer,
   pickNextArenaTheme,
   pickNextBossAttack,
   pickNextMeleeAction,
+  pickNextRoundModifier,
+  pickRandomArenaEvent,
   pickStyleForViewer,
+  pickWinningArenaVote,
   pushBeamRatio,
   recordBossRaidDamage,
   recordGifterContribution,
   recordLeaderboardWin,
+  recordRoundDamage,
+  recordTeamChatBurst,
+  registerReturningViewer,
   resolveBeamWinner,
   resolveChatRaidDamage,
+  resolveChatSpamCooldownMs,
   resolveGiftAction,
   resolveGiftRaidDamage,
+  sanitizeBossInterval,
+  sanitizeFighterMaxHp,
+  sanitizeGiftGoalTarget,
   sanitizeViewerName,
+  type TeamChatBurstState,
+  type ViewerActionCounts,
 } from './rules';
 import { resolveSpritePose } from './sprites';
 import {
   clearAllStudioStorage,
   loadGifters,
   loadLeaderboard,
+  loadReturningViewers,
   loadStudioSettings,
+  loadViewerPoints,
   saveGifters,
   saveLeaderboard,
+  saveReturningViewers,
   saveStudioSettings,
+  saveViewerPoints,
 } from './storage';
 import {
+  ArenaEventType,
+  ArenaThemeKey,
   ArenaWorld,
+  AssistStriker,
   BackgroundMode,
   BossPoseKey,
   ChatHypeState,
@@ -67,6 +111,7 @@ import {
   FighterStyleKey,
   FpsTarget,
   GiftActionKey,
+  GiftGoalState,
   GifterEntry,
   HudSnapshot,
   JointPose,
@@ -74,9 +119,16 @@ import {
   LikeGoalState,
   NotifItem,
   OrbPickup,
+  ReturningBannerState,
+  ReturningViewerProfile,
+  RoundDamageEntry,
+  RoundRecapInfo,
   SpotlightState,
   StudioSettings,
   TeamVotes,
+  TournamentMatch,
+  TournamentSize,
+  TournamentState,
 } from './types';
 
 function makeDefaultPose(): JointPose {
@@ -99,7 +151,9 @@ function makeFighter(
   styleKey: FighterStyleKey,
   w: number,
   floorY: number,
+  maxHp = 1000,
 ): Fighter {
+  const safeMaxHp = sanitizeFighterMaxHp(maxHp);
   const isLeft = side === 'p1';
   const x = isLeft ? w * 0.26 : w * 0.74;
   return {
@@ -113,9 +167,9 @@ function makeFighter(
     vx: 0,
     vy: 0,
     facing: isLeft ? 1 : -1,
-    hp: 1000,
-    maxHp: 1000,
-    displayHp: 1000,
+    hp: safeMaxHp,
+    maxHp: safeMaxHp,
+    displayHp: safeMaxHp,
     rage: 0,
     powerTimer: 0,
     transformFlash: 0,
@@ -136,6 +190,11 @@ function makeFighter(
     beltTail: Array.from({ length: 6 }, () => ({ x, y: floorY - 34 })),
     scarf: Array.from({ length: 8 }, () => ({ x, y: floorY - 88 })),
     action: null,
+    burnTimer: 0,
+    burnTickCd: 0,
+    burnAttackerSide: null,
+    chillTimer: 0,
+    shockTimer: 0,
     state: 'idle',
     stateTimer: 0,
     aiCd: 0.32 + Math.random() * 0.25,
@@ -150,15 +209,20 @@ export class KiClashEngine {
   private onSettingsUpdate: (settings: StudioSettings) => void;
   private world: ArenaWorld;
   private rafId: number | null = null;
+  private backgroundPaused = false;
   private lastTs = 0;
   private frameAccum = 0;
   private hudTimer = 0;
   private orbDropTimer = 11;
+  private arenaEventTimer = 15;
+  private lastArenaEvent: ArenaEventType | null = null;
+  private meteorIdCounter = 1;
   private orbIdCounter = 1;
   private notifIdCounter = 1;
   private chatIdCounter = 1;
   private spotlightIdCounter = 1;
   private welcomeIdCounter = 1;
+  private returningIdCounter = 1;
   private lastChatActionAt: Record<string, number> = {};
   private viewerTeams = new Map<string, FighterSide>();
   private viewerStyles = new Map<string, FighterStyleKey>();
@@ -176,14 +240,41 @@ export class KiClashEngine {
   private queue: string[] = ['Sora', 'Ruby', 'Zane', 'Nia', 'Leo', 'Hana'];
   private leaderboard: LeaderboardEntry[];
   private gifters: GifterEntry[];
+  private viewerPoints: Record<string, number> = {};
+  private returningViewers: Record<string, ReturningViewerProfile> = {};
+  private seenThisSession: Set<string> = new Set();
+  private sessionChatCounts: Record<string, { name: string; count: number }> = {};
+  private tournament: TournamentState | null = null;
   private votes: TeamVotes = { p1: 0, p2: 0 };
   private likeGoal: LikeGoalState;
+  private giftGoal: GiftGoalState;
   private chatHype: ChatHypeState = { current: 0, target: 8, burstsTriggered: 0 };
   private spotlight: SpotlightState | null = null;
   private commanderWelcome: CommanderWelcome | null = null;
+  private returningBanner: ReturningBannerState | null = null;
   private notifs: NotifItem[] = [];
   private chatLogs: ChatLogItem[] = [];
   private timers: number[] = [];
+  private lastHudSignature = '';
+  private avgFrameMs = 16.6;
+  private pendingLikeCount = 0;
+  private pendingLikeUser = '';
+  private likeFlushTimer: number | null = null;
+  private roundFighterDamage: { p1: number; p2: number } = { p1: 0, p2: 0 };
+  private roundViewerDamage: Record<string, RoundDamageEntry> = {};
+  private roundGifters: GifterEntry[] = [];
+  private roundRecap: RoundRecapInfo | null = null;
+  private desperatePromptSent = false;
+  private lastRealInteractionAt: number = Date.now();
+  private autoCrowdTimer = 3.5;
+  private autoCrowdIdleActive = false;
+  private arenaVotes: Partial<Record<ArenaThemeKey, number>> = {};
+  private teamBurstState: TeamChatBurstState = createTeamChatBurstState();
+  private viewerActionCounts: Map<string, ViewerActionCounts> = new Map();
+  private viewerLastChatAt: Map<string, number> = new Map();
+  private viewerLastCmdKind: Map<string, string> = new Map();
+  private roundChatCounts: Record<string, { name: string; count: number }> = {};
+  private lastElementBySide: Partial<Record<FighterSide, FighterStyleKey>> = {};
 
   constructor(
     canvas: HTMLCanvasElement,
@@ -204,7 +295,14 @@ export class KiClashEngine {
     AudioFX.setAnnouncerEnabled(this.settings.announcerEnabled);
     this.leaderboard = loadLeaderboard();
     this.gifters = loadGifters();
+    this.viewerPoints = loadViewerPoints();
+    this.returningViewers = loadReturningViewers();
     this.likeGoal = { current: 0, target: this.settings.likeGoalTarget, combosTriggered: 0 };
+    this.giftGoal = {
+      current: 0,
+      target: sanitizeGiftGoalTarget(this.settings.giftGoalTarget || 200),
+      milestonesTriggered: 0,
+    };
 
     const w = 360;
     const h = 640;
@@ -221,6 +319,8 @@ export class KiClashEngine {
       koSlowMoTimer: 0,
       koZoomFocusX: w * 0.5,
       koZoomFocusY: floorY - 64,
+      mangaSlashFlash: 0,
+      mangaSlashAngle: -0.45,
       time: 0,
       hitstop: 0,
       impactFlash: 0,
@@ -237,8 +337,8 @@ export class KiClashEngine {
         shakeX: 0,
         shakeY: 0,
       },
-      p1: makeFighter('p1', this.settings.defaultP1Name || 'Kairo', 0, 'solar', w, floorY),
-      p2: makeFighter('p2', this.settings.defaultP2Name || 'Freya', 3, 'emerald', w, floorY),
+      p1: makeFighter('p1', this.settings.defaultP1Name || 'Kairo', 0, 'solar', w, floorY, this.settings.fighterMaxHp),
+      p2: makeFighter('p2', this.settings.defaultP2Name || 'Freya', 3, 'emerald', w, floorY, this.settings.fighterMaxHp),
       afterimages: [],
       smearArcs: [],
       impactStars: [],
@@ -251,6 +351,10 @@ export class KiClashEngine {
       rocks: [],
       craters: [],
       floatTexts: [],
+      meteors: [],
+      roundModifier: 'normal',
+      arenaEvent: null,
+      assistStrikers: [],
       transformSeq: null,
       beamClash: null,
       ultimateSeq: null,
@@ -277,10 +381,14 @@ export class KiClashEngine {
   }
 
   public start(): void {
-    if (this.rafId !== null) return;
+    if (this.rafId !== null || this.backgroundPaused) return;
     this.lastTs = 0;
     this.frameAccum = 0;
     const tick = (ts: number) => {
+      if (this.backgroundPaused) {
+        this.rafId = null;
+        return;
+      }
       if (!this.lastTs) this.lastTs = ts;
       const rawDt = (ts - this.lastTs) / 1000;
       this.lastTs = ts;
@@ -293,6 +401,8 @@ export class KiClashEngine {
         return;
       }
       const dt = clampDt(this.frameAccum);
+      const stepMs = this.frameAccum * 1000;
+      this.avgFrameMs = this.avgFrameMs * 0.9 + Math.min(80, Math.max(4, stepMs)) * 0.1;
       this.frameAccum = 0;
 
       try {
@@ -307,11 +417,50 @@ export class KiClashEngine {
     this.rafId = requestAnimationFrame(tick);
   }
 
+  public setBackgroundPaused(paused: boolean): void {
+    if (this.backgroundPaused === paused) return;
+    this.backgroundPaused = paused;
+    if (paused) {
+      if (this.rafId !== null) {
+        cancelAnimationFrame(this.rafId);
+        this.rafId = null;
+      }
+      AudioFX.suspendForBackground();
+    } else {
+      AudioFX.resumeFromBackground();
+      this.lastTs = 0;
+      this.frameAccum = 0;
+      this.start();
+    }
+  }
+
+  private isMobileViewport(): boolean {
+    if (typeof window === 'undefined') return false;
+    return (
+      window.innerWidth <= 540 ||
+      this.world.w <= 480 ||
+      (typeof window.matchMedia === 'function' &&
+        window.matchMedia('(pointer: coarse)').matches)
+    );
+  }
+
+  private getParticleScale(): number {
+    const mobile = this.isMobileViewport();
+    const stressed = this.settings.adaptiveQuality && this.avgFrameMs > 20;
+    if (mobile) return stressed ? 0.45 : 0.78;
+    return stressed ? 0.55 : 1;
+  }
+
   public destroy(): void {
     if (this.rafId !== null) {
       cancelAnimationFrame(this.rafId);
       this.rafId = null;
     }
+    if (this.likeFlushTimer !== null) {
+      window.clearTimeout(this.likeFlushTimer);
+      this.likeFlushTimer = null;
+    }
+    this.pendingLikeCount = 0;
     for (const id of this.timers) {
       window.clearTimeout(id);
     }
@@ -319,7 +468,18 @@ export class KiClashEngine {
   }
 
   public resize(width: number, height: number): void {
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const isMobile =
+      width <= 480 ||
+      (typeof window !== 'undefined' &&
+        (window.innerWidth <= 540 ||
+          (typeof window.matchMedia === 'function' &&
+            window.matchMedia('(pointer: coarse)').matches)));
+    const dpr = computeOptimalDpr(
+      typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1,
+      isMobile,
+      this.settings.adaptiveQuality,
+      this.avgFrameMs,
+    );
     this.dpr = dpr;
     const w = Math.max(240, width);
     const h = Math.max(360, height);
@@ -350,16 +510,41 @@ export class KiClashEngine {
   }
 
   public updateSettings(patch: Partial<StudioSettings>, persist = true): void {
+    const nextPatch: Partial<StudioSettings> = { ...patch };
+    if (nextPatch.bossAutoInterval !== undefined) {
+      nextPatch.bossAutoInterval = sanitizeBossInterval(nextPatch.bossAutoInterval);
+    }
+    if (nextPatch.fighterMaxHp !== undefined) {
+      nextPatch.fighterMaxHp = sanitizeFighterMaxHp(nextPatch.fighterMaxHp);
+    }
+    if (nextPatch.giftGoalTarget !== undefined) {
+      nextPatch.giftGoalTarget = sanitizeGiftGoalTarget(nextPatch.giftGoalTarget);
+    }
     this.settings = {
       ...this.settings,
-      ...patch,
-      giftMappings: patch.giftMappings
-        ? patch.giftMappings.map((m) => ({ ...m }))
+      ...nextPatch,
+      giftMappings: nextPatch.giftMappings
+        ? nextPatch.giftMappings.map((m) => ({ ...m }))
         : this.settings.giftMappings.map((m) => ({ ...m })),
     };
     this.world.backgroundMode = this.settings.backgroundMode;
     AudioFX.setBgmEnabled(this.settings.bgmEnabled);
     AudioFX.setAnnouncerEnabled(this.settings.announcerEnabled);
+    if (nextPatch.fighterMaxHp !== undefined) {
+      const targetMax = sanitizeFighterMaxHp(this.settings.fighterMaxHp);
+      for (const f of [this.world.p1, this.world.p2]) {
+        const ratio = f.maxHp > 0 ? f.hp / f.maxHp : 1;
+        f.maxHp = targetMax;
+        if (f.state !== 'ko') {
+          f.hp = Math.max(1, Math.min(targetMax, Math.round(targetMax * ratio)));
+          f.displayHp = f.hp;
+        }
+      }
+      this.pushNotif(`HP Petarung: ${targetMax.toLocaleString()} HP`, '#0284c7');
+    }
+    if (nextPatch.bossAutoInterval !== undefined) {
+      this.pushNotif(`Interval Boss: Tiap ${this.settings.bossAutoInterval} Ronde`, '#e11d48');
+    }
     if (patch.arenaMode && patch.arenaMode !== 'auto' && patch.arenaMode !== this.world.arenaTheme) {
       this.world.arenaTheme = patch.arenaMode;
       this.world.craters = [];
@@ -369,6 +554,10 @@ export class KiClashEngine {
     this.likeGoal = {
       ...this.likeGoal,
       target: Math.max(10, Math.round(this.settings.likeGoalTarget || 100)),
+    };
+    this.giftGoal = {
+      ...this.giftGoal,
+      target: sanitizeGiftGoalTarget(this.settings.giftGoalTarget || 200),
     };
     if (persist) {
       saveStudioSettings(this.settings);
@@ -412,16 +601,37 @@ export class KiClashEngine {
     AudioFX.setBgmEnabled(this.settings.bgmEnabled);
     this.leaderboard = loadLeaderboard();
     this.gifters = [];
+    this.viewerPoints = {};
+    this.returningViewers = {};
+    this.seenThisSession.clear();
+    this.sessionChatCounts = {};
+    this.returningBanner = null;
+    this.tournament = null;
     this.votes = { p1: 0, p2: 0 };
     this.likeGoal = { current: 0, target: this.settings.likeGoalTarget, combosTriggered: 0 };
     this.world.backgroundMode = this.settings.backgroundMode;
     this.world.arenaTheme = this.settings.arenaMode === 'auto' ? 'canyon' : this.settings.arenaMode;
     this.world.floorDamage = 0;
     this.world.koSlowMoTimer = 0;
+    this.world.mangaSlashFlash = 0;
     this.world.craters = [];
     this.onSettingsUpdate(this.cloneSettings());
     this.pushNotif('Data & setting direset', '#475569');
     this.emitHud();
+  }
+
+  private addViewerScore(rawName: string, pts: number): void {
+    const next = awardViewerPoints(this.viewerPoints, rawName, pts);
+    if (next !== this.viewerPoints) {
+      this.viewerPoints = next;
+      saveViewerPoints(this.viewerPoints);
+    }
+  }
+
+  private getRankForName(rawName: string) {
+    const key = sanitizeViewerName(rawName, 12).toLowerCase();
+    const pts = key ? this.viewerPoints[key] || 0 : 0;
+    return getViewerRank(pts);
   }
 
   public unlockAudio(): void {
@@ -453,6 +663,8 @@ export class KiClashEngine {
 
   public joinViewer(rawName?: string, preferredSide?: FighterSide | 'auto'): void {
     AudioFX.unlock();
+    this.lastRealInteractionAt = Date.now();
+    this.autoCrowdIdleActive = false;
     const fallback = DEFAULT_NAMES[Math.floor(Math.random() * DEFAULT_NAMES.length)];
     const candidate = rawName && rawName.trim() ? rawName : fallback;
     const result = addChallengerToQueue(this.queue, candidate);
@@ -581,6 +793,8 @@ export class KiClashEngine {
 
   public handleGiftByName(rawGift: string, user?: string, customCoins?: number, forcedTarget?: FighterSide): void {
     AudioFX.unlock();
+    this.lastRealInteractionAt = Date.now();
+    this.autoCrowdIdleActive = false;
     const cleanUser = (user || 'Penonton').trim().slice(0, 12) || 'Penonton';
     const resolved = resolveGiftAction(this.settings.giftMappings, rawGift);
     if (!resolved) {
@@ -590,7 +804,15 @@ export class KiClashEngine {
 
     const coins = typeof customCoins === 'number' && customCoins > 0 ? customCoins : resolved.coins;
     this.gifters = recordGifterContribution(this.gifters, cleanUser, coins);
+    this.roundGifters = recordGifterContribution(this.roundGifters, cleanUser, coins);
     saveGifters(this.gifters);
+    this.addViewerScore(cleanUser, coins >= 100 ? 6 : 3);
+
+    const adv = advanceGiftGoal(this.giftGoal, coins);
+    this.giftGoal = adv.next;
+    if (adv.triggered) {
+      this.triggerGiftGoalMilestone();
+    }
 
     if (this.world.bossRaid && this.world.bossRaid.active && this.world.bossRaid.hp > 0) {
       const raidDmg = resolveGiftRaidDamage(coins);
@@ -618,10 +840,78 @@ export class KiClashEngine {
     this.emitHud();
   }
 
+  public triggerGiftGoalMilestone(): void {
+    AudioFX.unlock();
+    AudioFX.winFanfare();
+    this.addTrauma(0.65);
+    if (this.world.bossRaid && this.world.bossRaid.active && this.world.bossRaid.hp > 0) {
+      this.attackBossRaid('Target Gift', 500, 'ultimate');
+      this.pushNotif('TARGET GIFT TERCAPAI! +500 DMG KE BOSS!', '#facc15');
+    } else {
+      const roll = Math.random() < 0.5 ? 'orb_rain' : 'ki_surge';
+      this.triggerArenaEvent(roll);
+      this.gainRage(this.world.p1, 35, 'Gift Goal');
+      this.gainRage(this.world.p2, 35, 'Gift Goal');
+      this.pushNotif('TARGET GIFT TERCAPAI! BADAI ARENA & +35 RAGE!', '#facc15');
+    }
+    this.spawnShockRing(this.world.w * 0.5, this.world.floorY - 90, '#facc15', 130, 130, 5);
+    this.addFloatText(this.world.w * 0.5, this.world.floorY - 210, 'GIFT GOAL REACHED!', '#facc15', 20);
+    this.emitHud();
+  }
+
+  public triggerAssistStrike(side: FighterSide, supporter = 'Penonton'): void {
+    if (this.world.koBanner) return;
+    AudioFX.unlock();
+    const cleanUser = sanitizeViewerName(supporter, 12) || 'Penonton';
+    const target = side === 'p1' ? this.world.p1 : this.world.p2;
+    const opp = side === 'p1' ? this.world.p2 : this.world.p1;
+    if (target.state === 'ko') return;
+
+    const need = evaluateAssistNeed(target.hp, target.maxHp, opp.hp, opp.maxHp);
+    target.hp = Math.min(target.maxHp, target.hp + need.healAmount);
+    target.displayHp = target.hp;
+    this.gainRage(target, need.rageBonus, cleanUser);
+
+    const supporterStyleKey =
+      this.viewerStyles.get(cleanUser.toLowerCase()) ||
+      (side === 'p1' ? 'solar' : 'emerald');
+    const supporterStyle = FIGHTER_STYLES[supporterStyleKey];
+    const facing: 1 | -1 = target.facing;
+    const startX = facing === 1 ? Math.max(-40, target.x - 140) : Math.min(this.world.w + 40, target.x + 140);
+
+    const striker: AssistStriker = {
+      id: Date.now() + Math.random(),
+      x: startX,
+      y: this.world.floorY,
+      targetX: target.x + facing * 36,
+      side,
+      supporter: cleanUser,
+      style: supporterStyle,
+      facing,
+      timer: 0.9,
+      maxTimer: 0.9,
+      slashDone: false,
+    };
+    this.world.assistStrikers.push(striker);
+
+    this.spawnShockRing(target.x, target.y - 42, supporterStyle.spark, 70, 70, 3.2);
+    this.spawnSparks(target.x, target.y - 42, supporterStyle.spark, 14, 210, true);
+    this.addFloatText(target.x, target.y - 120, `ASSIST ${cleanUser}! +${need.healAmount} HP`, '#38bdf8', 15);
+    this.pushNotif(`BANTUAN ASSIST! ${cleanUser} bela ${target.name}!`, '#0284c7');
+    this.addViewerScore(cleanUser, need.urgent ? 8 : 4);
+    this.roundViewerDamage = recordRoundDamage(this.roundViewerDamage, cleanUser, need.damageAmount, side);
+    AudioFX.vanish();
+    AudioFX.finisherSlash();
+    this.emitHud();
+  }
+
   private dispatchGiftAction(action: GiftActionKey, side: FighterSide, sender: string): void {
     switch (action) {
       case 'heal':
         this.triggerHeal(side, sender);
+        break;
+      case 'assist':
+        this.triggerAssistStrike(side, sender);
         break;
       case 'powerup':
         this.triggerPowerUp(side, sender);
@@ -661,13 +951,13 @@ export class KiClashEngine {
     this.handleChatMessage(user, text);
   }
 
-  public spawnArenaOrb(forcedKind?: 'senzu' | 'rage' | 'ki'): void {
+  public spawnArenaOrb(forcedKind?: 'senzu' | 'rage' | 'ki', maxAllowed = 2): void {
     if (this.world.koBanner) return;
-    if (this.world.orbPickups.length >= 2) return;
+    if (this.world.orbPickups.length >= maxAllowed) return;
     const roll = Math.random();
     const kind: OrbPickup['kind'] =
       forcedKind ?? (roll < 0.42 ? 'senzu' : roll < 0.78 ? 'rage' : 'ki');
-    const x = this.world.w * (0.24 + Math.random() * 0.52);
+    const x = this.world.w * (0.2 + Math.random() * 0.6);
     const y = this.world.floorY - 38;
     this.world.orbPickups.push({
       id: this.orbIdCounter++,
@@ -680,6 +970,26 @@ export class KiClashEngine {
       bobPhase: Math.random() * Math.PI * 2,
     });
     this.spawnShockRing(x, y, kind === 'senzu' ? '#34d399' : kind === 'rage' ? '#fb7185' : '#facc15', 34, 16, 2.4);
+  }
+
+  public triggerArenaEvent(forcedType?: ArenaEventType): void {
+    AudioFX.unlock();
+    if (this.world.koBanner) return;
+    const type = forcedType ?? pickRandomArenaEvent(this.lastArenaEvent);
+    this.lastArenaEvent = type;
+    const meta = ARENA_EVENT_META[type];
+    this.world.arenaEvent = {
+      type,
+      label: meta.label,
+      accentColor: meta.accentColor,
+      timer: meta.duration,
+      maxTimer: meta.duration,
+      spawnCd: 0.2,
+    };
+    this.arenaEventTimer = 18 + Math.random() * 6;
+    AudioFX.arenaEventAlert();
+    this.pushNotif(`EVENT ARENA: ${meta.label}`, meta.accentColor);
+    this.emitHud();
   }
 
   private resolveChatSide(userKey: string, requested: FighterSide | 'auto'): FighterSide {
@@ -696,9 +1006,12 @@ export class KiClashEngine {
 
   private applyFighterElement(side: FighterSide, styleKey: FighterStyleKey, user: string): Fighter {
     const fighter = side === 'p1' ? this.world.p1 : this.world.p2;
+    const prevStyle = this.lastElementBySide[side] || fighter.style.key;
     fighter.style = FIGHTER_STYLES[styleKey];
     fighter.transformFlash = 0.28;
+    this.lastElementBySide[side] = styleKey;
     this.viewerStyles.set(user.toLowerCase(), styleKey);
+    AudioFX.playElementStinger(styleKey);
     this.spawnSparks(fighter.x, fighter.y - 68, fighter.style.spark, 14, 210, true);
     this.spawnShockRing(fighter.x, this.world.floorY, fighter.style.spark, 64, 18, 3);
     this.addFloatText(
@@ -712,7 +1025,85 @@ export class KiClashEngine {
       `${user} ubah ${fighter.name} → ${STYLE_DISPLAY_NAMES[styleKey]}!`,
       fighter.style.gi,
     );
+
+    const reaction = detectElementalReaction(prevStyle, styleKey);
+    if (reaction && !this.world.koBanner) {
+      AudioFX.reactionBurst();
+      this.spawnSparks(fighter.x, fighter.y - 72, reaction.color, 20, 260, true);
+      this.spawnShockRing(fighter.x, this.world.floorY - 12, reaction.color, 96, 26, 4);
+      this.addFloatText(fighter.x, fighter.y - 262, reaction.label, reaction.color, 18);
+      this.world.camera.trauma = Math.min(1, this.world.camera.trauma + 0.35);
+      if (this.world.bossRaid && this.world.bossRaid.active && this.world.bossRaid.hp > 0) {
+        this.attackBossRaid(user, reaction.damage, 'ki');
+      } else {
+        const opp = side === 'p1' ? this.world.p2 : this.world.p1;
+        if (opp.state !== 'ko') {
+          opp.hp = Math.max(0, opp.hp - reaction.damage);
+          opp.hitFlash = 0.22;
+          this.roundFighterDamage[side] += reaction.damage;
+          this.roundViewerDamage = recordRoundDamage(
+            this.roundViewerDamage,
+            user,
+            reaction.damage,
+            side,
+          );
+          if (opp.hp <= 0) {
+            this.handleKO(fighter);
+          }
+        }
+      }
+      if (reaction.heal > 0) {
+        fighter.hp = Math.min(fighter.maxHp, fighter.hp + reaction.heal);
+      }
+      if (reaction.rageDelta > 0) {
+        this.gainRage(fighter, reaction.rageDelta, reaction.label);
+      }
+      this.pushNotif(`REAKSI ELEMEN: ${reaction.label} (${user})`, reaction.color);
+    }
+
     return fighter;
+  }
+
+  public clearSpriteCaches(): void {
+    const cleared = clearOffscreenSpriteCaches();
+    this.pushNotif(
+      `Cache dibersihkan (${cleared.tinted + cleared.filtered} sprite)`,
+      '#0ea5e9',
+    );
+    this.emitHud();
+  }
+
+  private bumpViewerAction(userKey: string, field: keyof ViewerActionCounts): void {
+    const prev = this.viewerActionCounts.get(userKey) || {
+      heal: 0,
+      kiblast: 0,
+      assist: 0,
+      boss: 0,
+    };
+    prev[field] += 1;
+    this.viewerActionCounts.set(userKey, prev);
+  }
+
+  private bumpTeamChatBurst(side: FighterSide, user: string): void {
+    if (this.world.koBanner || this.world.bossRaid?.active) return;
+    const res = recordTeamChatBurst(this.teamBurstState, side, Date.now(), 6000, 5, 5000);
+    this.teamBurstState = res.next;
+    if (res.triggered) {
+      const fighter = side === 'p1' ? this.world.p1 : this.world.p2;
+      const opp = side === 'p1' ? this.world.p2 : this.world.p1;
+      AudioFX.teamRushSfx();
+      this.gainRage(fighter, 30, 'TEAM RUSH');
+      if (opp.state !== 'ko') {
+        const bonusDmg = 85;
+        opp.hp = Math.max(1, opp.hp - bonusDmg);
+        opp.hitFlash = 0.2;
+        this.roundFighterDamage[side] += bonusDmg;
+        this.spawnSparks(opp.x, opp.y - 60, fighter.style.spark, 16, 240, true);
+      }
+      this.spawnShockRing(fighter.x, this.world.floorY, fighter.style.spark, 88, 22, 3.6);
+      this.addFloatText(fighter.x, fighter.y - 258, 'TEAM RUSH x5!', fighter.style.spark, 18);
+      this.pushNotif(`TEAM RUSH TIM ${side === 'p1' ? '1' : '2'}! (${user})`, fighter.style.gi);
+    }
   }
 
   private canRunChatAction(key: string, cooldownMs: number): boolean {
@@ -726,6 +1117,11 @@ export class KiClashEngine {
   private bumpChatHype(sender: string): void {
     const res = advanceChatHype(this.chatHype, 1);
     this.chatHype = res.next;
+    const evRes = advanceGiftGoal(this.giftGoal, 10);
+    this.giftGoal = evRes.next;
+    if (evRes.triggered && !this.world.koBanner) {
+      this.triggerGiftGoalMilestone();
+    }
     if (res.triggered && !this.world.koBanner) {
       if (this.world.bossRaid && this.world.bossRaid.active && this.world.bossRaid.hp > 0) {
         this.pushNotif(`CHAT HYPE PENUH! COMBO RAID!`, '#d97706');
@@ -749,21 +1145,90 @@ export class KiClashEngine {
     streak?: number,
   ): void {
     const id = this.chatIdCounter++;
-    this.chatLogs = [...this.chatLogs.slice(-3), { id, user, text, badge, color, team, streak }];
+    const rank = this.getRankForName(user);
+    const rankLabel = rank.tier >= 2 ? rank.label : undefined;
+    const role = computeViewerTitle(this.viewerActionCounts.get(user.toLowerCase()));
+    this.chatLogs = [
+      ...this.chatLogs.slice(-3),
+      {
+        id,
+        user,
+        text,
+        badge,
+        color,
+        team,
+        streak,
+        rankLabel,
+        roleBadge: role?.label,
+        roleColor: role?.color,
+      },
+    ];
     const tId = window.setTimeout(() => {
       this.chatLogs = this.chatLogs.filter((item) => item.id !== id);
+      this.timers = this.timers.filter((timerId) => timerId !== tId);
       this.emitHud();
     }, 14000);
     this.timers.push(tId);
   }
 
-  private handleChatMessage(rawUser: string, rawText: string): void {
+  private handleChatMessage(rawUser: string, rawText: string, isAutoCrowd = false): void {
+    if (!isAutoCrowd) {
+      this.lastRealInteractionAt = Date.now();
+      this.autoCrowdIdleActive = false;
+    }
     const user = sanitizeViewerName(rawUser, 12) || 'Penonton';
-    const cleanText = String(rawText || '').replace(/[\r\n\t]+/g, ' ').trim().slice(0, 36);
-    if (!cleanText) return;
+    const fullText = String(rawText || '')
+      .replace(/[\u200B-\u200D\uFEFF\u2060\r\n\t]+/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, 80);
+    if (!fullText) return;
+    const cleanText = fullText.slice(0, 40);
 
     const userKey = user.toLowerCase();
-    const cmd = parseChatCommand(cleanText);
+    const nowMs = Date.now();
+    if (!isAutoCrowd && !isChatMessageClean(fullText)) {
+      return;
+    }
+
+    const cmd = parseChatCommand(fullText);
+
+    if (!isAutoCrowd && userKey !== 'host') {
+      const prevKind = this.viewerLastCmdKind.get(userKey);
+      const cooldownMs = resolveChatSpamCooldownMs(prevKind, cmd.kind);
+      if (cooldownMs > 0 && isSpamBlocked(this.viewerLastChatAt.get(userKey), nowMs, cooldownMs)) {
+        return;
+      }
+    }
+    this.viewerLastChatAt.set(userKey, nowMs);
+    this.viewerLastCmdKind.set(userKey, cmd.kind);
+
+    if (!isAutoCrowd) {
+      if (!this.seenThisSession.has(userKey)) {
+        this.seenThisSession.add(userKey);
+        const reg = registerReturningViewer(this.returningViewers, user, nowMs);
+        this.returningViewers = reg.next;
+        saveReturningViewers(this.returningViewers);
+        if (reg.isReturning && reg.profile.visits >= 2) {
+          this.showReturningBanner(reg.profile);
+        }
+      } else {
+        const prevProfile = this.returningViewers[userKey];
+        if (prevProfile) {
+          this.returningViewers = {
+            ...this.returningViewers,
+            [userKey]: {
+              ...prevProfile,
+              lastSeenAt: nowMs,
+              totalChats: prevProfile.totalChats + 1,
+            },
+          };
+          if (prevProfile.totalChats % 5 === 0) {
+            saveReturningViewers(this.returningViewers);
+          }
+        }
+      }
+    }
 
     if (cmd.kind === 'none') {
       this.pushChatLog(user, cleanText, undefined, '#94a3b8', this.viewerTeams.get(userKey));
@@ -771,8 +1236,43 @@ export class KiClashEngine {
       return;
     }
 
+    this.addViewerScore(user, 1);
     const streak = (this.viewerCommandCounts.get(userKey) || 0) + 1;
     this.viewerCommandCounts.set(userKey, streak);
+    const prevRoundCount = this.roundChatCounts[userKey]?.count || 0;
+    this.roundChatCounts[userKey] = { name: user, count: prevRoundCount + 1 };
+    const prevSessionCount = this.sessionChatCounts[userKey]?.count || 0;
+    this.sessionChatCounts[userKey] = { name: user, count: prevSessionCount + 1 };
+
+    if (cmd.kind === 'arena_vote') {
+      this.arenaVotes[cmd.theme] = (this.arenaVotes[cmd.theme] || 0) + 1;
+      const meta = ARENA_META[cmd.theme];
+      this.pushChatLog(
+        user,
+        cleanText,
+        `ARENA ${meta.name.split(' ')[0].toUpperCase()}`,
+        '#38bdf8',
+        this.viewerTeams.get(userKey),
+        streak,
+      );
+      this.pushNotif(`${user} pilih arena ${meta.name} (${this.arenaVotes[cmd.theme]} suara)`, '#0284c7');
+      this.bumpChatHype(user);
+      this.emitHud();
+      return;
+    }
+
+    if (cmd.kind === 'assist') {
+      const assistSide = this.resolveChatSide(userKey, cmd.side);
+      this.bumpViewerAction(userKey, 'assist');
+      this.pushChatLog(user, cleanText, 'ASSIST!', '#38bdf8', assistSide, streak);
+      if (this.canRunChatAction(`assist:${assistSide}`, 950)) {
+        this.triggerAssistStrike(assistSide, user);
+      }
+      this.bumpTeamChatBurst(assistSide, user);
+      this.bumpChatHype(user);
+      this.emitHud();
+      return;
+    }
 
     if (this.world.bossRaid && this.world.bossRaid.active && this.world.bossRaid.hp > 0 && this.world.bossRaid.defeatTimer <= 0) {
       if (cmd.kind === 'element') {
@@ -827,6 +1327,7 @@ export class KiClashEngine {
       }
 
       const raidDmg = resolveChatRaidDamage(cmd.kind);
+      this.bumpViewerAction(userKey, 'boss');
       this.attackBossRaid(user, raidDmg, cmd.kind === 'ultimate' ? 'ultimate' : 'ki');
       this.pushChatLog(user, cleanText, `RAID -${raidDmg}`, '#f43f5e', undefined, streak);
       this.bumpChatHype(user);
@@ -898,6 +1399,34 @@ export class KiClashEngine {
       return;
     }
 
+    if (cmd.kind === 'like') {
+      this.pushChatLog(user, cleanText, 'TAP!', '#fb7185', this.viewerTeams.get(userKey), streak);
+      this.addLikes(5, user);
+      this.bumpChatHype(user);
+      this.emitHud();
+      return;
+    }
+
+    if (cmd.kind === 'event') {
+      this.pushChatLog(user, cleanText, 'EVENT!', '#f59e0b', this.viewerTeams.get(userKey), streak);
+      if (this.canRunChatAction('event', 8000) && !this.world.arenaEvent && !this.world.bossRaid?.active) {
+        this.triggerArenaEvent();
+      }
+      this.bumpChatHype(user);
+      this.emitHud();
+      return;
+    }
+
+    if (cmd.kind === 'boss') {
+      this.pushChatLog(user, cleanText, 'BOSS!', '#f43f5e', this.viewerTeams.get(userKey), streak);
+      if (this.canRunChatAction('boss', 12000) && !this.world.bossRaid?.active) {
+        this.startBossRaid();
+      }
+      this.bumpChatHype(user);
+      this.emitHud();
+      return;
+    }
+
     const side = this.resolveChatSide(userKey, cmd.side);
     const fighter = side === 'p1' ? this.world.p1 : this.world.p2;
 
@@ -909,6 +1438,7 @@ export class KiClashEngine {
         this.addFloatText(fighter.x, fighter.y - 236, `AMUK! - ${user}`, '#fda4af', 15);
         this.pushNotif(`${user} bikin ${fighter.name} marah!`, '#e11d48');
       }
+      this.bumpTeamChatBurst(side, user);
       this.bumpChatHype(user);
       this.emitHud();
       return;
@@ -916,19 +1446,21 @@ export class KiClashEngine {
 
     if (cmd.kind === 'attack') {
       this.pushChatLog(user, cleanText, 'SERANG', '#fb923c', side, streak);
-      if (this.canRunChatAction('attack', 800)) {
+      if (this.canRunChatAction(`attack:${side}`, 550)) {
         this.triggerRushCombo(side, user);
         this.gainRage(fighter, 8, user);
         this.addFloatText(fighter.x, fighter.y - 236, `GAS! - ${user}`, '#fdba74', 15);
       }
+      this.bumpTeamChatBurst(side, user);
       this.bumpChatHype(user);
       this.emitHud();
       return;
     }
 
     if (cmd.kind === 'kiblast') {
+      this.bumpViewerAction(userKey, 'kiblast');
       this.pushChatLog(user, cleanText, 'TEMBAK', '#38bdf8', side, streak);
-      if (this.canRunChatAction('kiblast', 750)) {
+      if (this.canRunChatAction(`kiblast:${side}`, 550)) {
         if (!this.world.koBanner && !this.world.beamClash && !this.world.ultimateSeq && !this.world.flurryClash) {
           this.triggerKiBarrage(side, user);
         } else {
@@ -936,14 +1468,16 @@ export class KiClashEngine {
         }
         this.addFloatText(fighter.x, fighter.y - 236, `TEMBAK! - ${user}`, '#7dd3fc', 15);
       }
+      this.bumpTeamChatBurst(side, user);
       this.bumpChatHype(user);
       this.emitHud();
       return;
     }
 
     if (cmd.kind === 'heal') {
+      this.bumpViewerAction(userKey, 'heal');
       this.pushChatLog(user, cleanText, '+90 HP', '#34d399', side, streak);
-      if (this.canRunChatAction(`heal:${side}`, 1400) && !this.world.koBanner) {
+      if (this.canRunChatAction(`heal:${side}`, 950) && !this.world.koBanner) {
         fighter.hp = Math.min(fighter.maxHp, fighter.hp + 90);
         this.spawnShockRing(fighter.x, this.world.floorY, '#34d399', 64, 18, 2.8);
         this.spawnSparks(fighter.x, fighter.y - 62, '#6ee7b7', 12, 145, true);
@@ -951,6 +1485,7 @@ export class KiClashEngine {
         AudioFX.heal();
         this.pushNotif(`${user} sembuhkan ${fighter.name}!`, '#059669');
       }
+      this.bumpTeamChatBurst(side, user);
       this.bumpChatHype(user);
       this.emitHud();
       return;
@@ -964,6 +1499,7 @@ export class KiClashEngine {
         this.gainRage(fighter, 22, user);
         this.addFloatText(fighter.x, fighter.y - 236, `CHARGING! - ${user}`, '#fde047', 15);
       }
+      this.bumpTeamChatBurst(side, user);
       this.bumpChatHype(user);
       this.emitHud();
       return;
@@ -973,28 +1509,41 @@ export class KiClashEngine {
   private gainRage(f: Fighter, amount: number, reason?: string): void {
     if (this.world.koBanner || f.state === 'ko') return;
     if (isFighterEnraged(f)) return;
-    f.rage = clampRage(f.rage + amount);
+    const modMeta = ROUND_MODIFIER_META[this.world.roundModifier];
+    f.rage = clampRage(f.rage + amount * modMeta.rageGainMult);
+    if (f.rage >= 60) {
+      prefetchSuperSprites(f.style.key);
+    }
     if (f.rage >= 100) {
       this.triggerPowerUp(f.side, reason || 'AMUKAN');
     }
   }
 
+  private queueIncomingLike(count: number, user: string): void {
+    this.lastRealInteractionAt = Date.now();
+    this.autoCrowdIdleActive = false;
+    this.pendingLikeCount += Math.max(1, Math.round(count));
+    if (user) this.pendingLikeUser = user;
+    if (this.likeFlushTimer !== null) return;
+    this.likeFlushTimer = window.setTimeout(() => {
+      this.likeFlushTimer = null;
+      const total = this.pendingLikeCount;
+      const sender = this.pendingLikeUser;
+      this.pendingLikeCount = 0;
+      this.pendingLikeUser = '';
+      if (total > 0) {
+        this.addLikes(total, sender || undefined);
+      }
+    }, 80);
+  }
+
   public handleIncomingPayload(raw: unknown): void {
     const evt = parseIncomingEvent(raw);
     if (!evt) return;
-    if (evt.type === 'join') {
-      this.joinViewer(evt.user);
-      return;
-    }
-    if (evt.type === 'like') {
-      this.addLikes(evt.count, evt.user);
-      return;
-    }
+    // Chat-only mode: TikTok Live Studio only responds reliably to viewer chat comments
     if (evt.type === 'chat') {
       this.handleChatMessage(evt.user, evt.text);
-      return;
     }
-    this.handleGiftByName(evt.gift, evt.user, evt.coins, evt.target);
   }
 
   public resetArena(): void {
@@ -1010,8 +1559,23 @@ export class KiClashEngine {
     this.world.arenaTheme = nextTheme;
     this.world.floorDamage = 0;
     this.world.koSlowMoTimer = 0;
-    this.world.p1 = makeFighter('p1', name1, 0, style1, w, floorY);
-    this.world.p2 = makeFighter('p2', name2, 0, style2, w, floorY);
+    this.world.mangaSlashFlash = 0;
+    this.world.roundModifier = 'normal';
+    this.world.arenaEvent = null;
+    this.world.meteors = [];
+    this.arenaEventTimer = 15;
+    this.world.p1 = makeFighter('p1', name1, 0, style1, w, floorY, this.settings.fighterMaxHp);
+    this.world.p2 = makeFighter('p2', name2, 0, style2, w, floorY, this.settings.fighterMaxHp);
+    this.world.assistStrikers = [];
+    this.roundFighterDamage = { p1: 0, p2: 0 };
+    this.roundViewerDamage = {};
+    this.roundChatCounts = {};
+    this.arenaVotes = {};
+    this.teamBurstState = createTeamChatBurstState();
+    this.lastElementBySide = {};
+    this.roundGifters = [];
+    this.roundRecap = null;
+    this.desperatePromptSent = false;
     this.world.koBanner = null;
     this.world.transformSeq = null;
     this.world.beamClash = null;
@@ -1071,6 +1635,7 @@ export class KiClashEngine {
 
     f.rage = 0;
     f.powerTimer = 10.5;
+    prefetchSuperSprites(f.style.key);
     f.transformFlash = 0.72;
     f.auraScale = 1.9;
     f.squashX = 1.26;
@@ -1131,6 +1696,7 @@ export class KiClashEngine {
     caster.action = null;
     caster.state = 'ultimateCharge';
     caster.powerTimer = Math.max(caster.powerTimer, 4.0);
+    prefetchSuperSprites(caster.style.key);
 
     target.x = side === 'p1' ? w * 0.78 : w * 0.22;
     target.y = floorY;
@@ -1258,6 +1824,7 @@ export class KiClashEngine {
     p1.action = null;
     p1.state = 'beamCharge';
     p1.powerTimer = Math.max(p1.powerTimer, 5.4);
+    prefetchSuperSprites(p1.style.key);
 
     p2.x = w * 0.83;
     p2.y = floorY;
@@ -1267,6 +1834,7 @@ export class KiClashEngine {
     p2.action = null;
     p2.state = 'beamCharge';
     p2.powerTimer = Math.max(p2.powerTimer, 5.4);
+    prefetchSuperSprites(p2.style.key);
 
     this.world.beamClash = {
       phase: 'charge',
@@ -1304,7 +1872,17 @@ export class KiClashEngine {
     commandCount: number,
   ): void {
     const id = this.welcomeIdCounter++;
-    this.commanderWelcome = { id, user, side, fighterName, styleKey, commandCount };
+    const rank = this.getRankForName(user);
+    this.commanderWelcome = {
+      id,
+      user,
+      side,
+      fighterName,
+      styleKey,
+      commandCount,
+      rankLabel: rank.label,
+      rankColor: rank.color,
+    };
     const tId = window.setTimeout(() => {
       if (this.commanderWelcome && this.commanderWelcome.id === id) {
         this.commanderWelcome = null;
@@ -1312,6 +1890,105 @@ export class KiClashEngine {
       }
     }, 3400);
     this.timers.push(tId);
+  }
+
+  private showReturningBanner(profile: ReturningViewerProfile): void {
+    const id = this.returningIdCounter++;
+    const rank = this.getRankForName(profile.name);
+    this.returningBanner = {
+      id,
+      name: profile.name,
+      visits: profile.visits,
+      totalChats: profile.totalChats,
+      rankLabel: rank.tier >= 2 ? rank.label : undefined,
+      rankColor: rank.color,
+    };
+    const tId = window.setTimeout(() => {
+      if (this.returningBanner && this.returningBanner.id === id) {
+        this.returningBanner = null;
+        this.emitHud();
+      }
+    }, 3800);
+    this.timers.push(tId);
+  }
+
+  public simulateReturningViewer(rawName = 'Bima'): void {
+    AudioFX.unlock();
+    const user = sanitizeViewerName(rawName, 12) || 'Bima';
+    const key = user.toLowerCase();
+    const existing = this.returningViewers[key];
+    const seedProfile: ReturningViewerProfile = {
+      name: user,
+      visits: (existing?.visits || 2) + 1,
+      lastSeenAt: Date.now() - 45 * 60 * 1000,
+      totalChats: (existing?.totalChats || 18) + 1,
+    };
+    this.returningViewers = { ...this.returningViewers, [key]: { ...seedProfile, lastSeenAt: Date.now() } };
+    saveReturningViewers(this.returningViewers);
+    this.showReturningBanner(seedProfile);
+    this.pushNotif(`Selamat datang kembali, ${user}! (Kunjungan #${seedProfile.visits})`, '#0ea5e9');
+    this.emitHud();
+  }
+
+  public startTournament(size: TournamentSize = 4): void {
+    AudioFX.unlock();
+    if (this.world.bossRaid?.active) {
+      this.endBossRaid(false);
+    }
+    const entrants = [this.world.p1.name, this.world.p2.name, ...this.queue];
+    this.tournament = createTournamentBracket(entrants, size);
+    const firstMatch = getCurrentTournamentMatch(this.tournament);
+    if (firstMatch) {
+      this.applyTournamentMatch(firstMatch);
+    }
+    const label = formatTournamentRoundLabel(this.tournament.round, this.tournament.maxRounds);
+    this.pushNotif(`TURNAMEN ${size} PEMAIN DIMULAI! · ${label}`, '#f59e0b');
+    AudioFX.announcerGong();
+    this.emitHud();
+  }
+
+  public stopTournament(): void {
+    if (!this.tournament) return;
+    this.tournament = null;
+    this.pushNotif('Mode turnamen dihentikan', '#475569');
+    this.emitHud();
+  }
+
+  private applyTournamentMatch(match: TournamentMatch): void {
+    const { w, floorY } = this.world;
+    const targetMaxHp = sanitizeFighterMaxHp(this.settings.fighterMaxHp);
+    const p1Key = match.p1.toLowerCase();
+    const p2Key = match.p2.toLowerCase();
+    const p1Style = this.viewerStyles.get(p1Key) || pickStyleForViewer(match.p1);
+    const p2Style =
+      this.viewerStyles.get(p2Key) && this.viewerStyles.get(p2Key) !== p1Style
+        ? (this.viewerStyles.get(p2Key) as FighterStyleKey)
+        : pickStyleForViewer(match.p2, p1Style, [p1Style]);
+    this.viewerStyles.set(p1Key, p1Style);
+    this.viewerStyles.set(p2Key, p2Style);
+
+    const f1 = makeFighter('p1', match.p1, 0, p1Style, w, floorY, targetMaxHp);
+    const f2 = makeFighter('p2', match.p2, 0, p2Style, w, floorY, targetMaxHp);
+    f1.hueShift = this.viewerHueShifts.get(p1Key) ?? 0;
+    f2.hueShift = this.viewerHueShifts.get(p2Key) ?? 0;
+    this.world.p1 = f1;
+    this.world.p2 = f2;
+    this.world.koBanner = null;
+    this.world.beamClash = null;
+    this.world.flurryClash = null;
+    this.world.ultimateSeq = null;
+    this.world.transformSeq = null;
+    this.world.kiOrbs = [];
+    this.world.orbPickups = [];
+    this.world.assistStrikers = [];
+    this.world.smearArcs = [];
+    this.world.afterimages = [];
+    this.roundRecap = null;
+    this.roundFighterDamage = { p1: 0, p2: 0 };
+    this.roundViewerDamage = {};
+    this.roundChatCounts = {};
+    this.votes = { p1: 0, p2: 0 };
+    this.claimedSides.clear();
   }
 
   private pushNotif(text: string, bg: string): void {
@@ -1326,17 +2003,34 @@ export class KiClashEngine {
 
   private emitHud(): void {
     const { beamClash, ultimateSeq, transformSeq, p1, p2, koBanner } = this.world;
-    this.onHudUpdate({
+    const leaderboardWithRank = getTopLeaderboard(this.leaderboard, 4).map((row) => {
+      const rank = this.getRankForName(row.name);
+      return {
+        ...row,
+        rankLabel: rank.tier >= 2 ? rank.label : undefined,
+        rankColor: rank.color,
+      };
+    });
+    const topSupporters = getTopSupporters(this.sessionChatCounts, 3).map((row) => {
+      const key = row.name.toLowerCase();
+      const title = computeViewerTitle(this.viewerActionCounts.get(key));
+      return title ? { ...row, roleLabel: title.label, roleColor: title.color } : row;
+    });
+    const snapshot: HudSnapshot = {
       queue: this.queue.slice(),
-      leaderboard: getTopLeaderboard(this.leaderboard, 4),
+      leaderboard: leaderboardWithRank,
       topGifters: getTopGifters(this.gifters, 3),
+      topSupporters,
       notifs: this.notifs.slice(),
       chatLogs: this.chatLogs.slice(),
       spotlight: this.spotlight,
       commanderWelcome: this.commanderWelcome,
+      returningBanner: this.returningBanner,
+      tournament: this.tournament ? { ...this.tournament, matches: this.tournament.matches.map((m) => ({ ...m })), winners: this.tournament.winners.slice() } : null,
       transformCutin: transformSeq ? { ...transformSeq } : null,
       votes: { ...this.votes },
       likeGoal: { ...this.likeGoal },
+      giftGoal: { ...this.giftGoal },
       chatHype: { ...this.chatHype },
       beamActive: Boolean(beamClash),
       beamPhase: beamClash ? beamClash.phase : 'none',
@@ -1350,6 +2044,8 @@ export class KiClashEngine {
       p2Style: p2.style.key,
       p1Hp: Math.ceil(p1.hp),
       p2Hp: Math.ceil(p2.hp),
+      p1MaxHp: p1.maxHp,
+      p2MaxHp: p2.maxHp,
       p1Rage: Math.round(p1.rage),
       p2Rage: Math.round(p2.rage),
       p1Super: isFighterEnraged(p1),
@@ -1359,7 +2055,40 @@ export class KiClashEngine {
       p1Wins: p1.wins,
       p2Wins: p2.wins,
       arenaTheme: this.world.arenaTheme,
+      arenaVotes: { ...this.arenaVotes },
       floorDamage: Math.round(this.world.floorDamage),
+      roundsToNextBoss: this.world.bossRaid?.active
+        ? null
+        : computeRoundsUntilBoss(
+            this.roundsPlayed,
+            this.settings.autoBossRaid,
+            this.settings.bossAutoInterval,
+          ),
+      roundModifier: this.world.roundModifier,
+      championBounty: (() => {
+        if (this.world.bossRaid?.active) return null;
+        const champ = p1.wins >= p2.wins ? p1 : p2;
+        const b = computeChampionBounty(champ.wins);
+        if (!b.active) return null;
+        return {
+          side: champ.side,
+          name: champ.name,
+          wins: champ.wins,
+          bountyPoints: b.bountyPoints,
+          tierLabel: b.tierLabel,
+        };
+      })(),
+      arenaEvent: this.world.arenaEvent
+        ? {
+            type: this.world.arenaEvent.type,
+            label: this.world.arenaEvent.label,
+            accentColor: this.world.arenaEvent.accentColor,
+            remaining: Math.ceil(this.world.arenaEvent.timer),
+          }
+        : null,
+      koFinisherActive: this.world.koSlowMoTimer > 0,
+      autoCrowdIdleActive: this.autoCrowdIdleActive,
+      roundRecap: this.roundRecap,
       bossRaid: this.world.bossRaid
         ? {
             active: this.world.bossRaid.active,
@@ -1382,7 +2111,11 @@ export class KiClashEngine {
           }
         : null,
       winnerText: koBanner ? koBanner.text : null,
-    });
+    };
+    const nextSig = computeHudSignature(snapshot);
+    if (nextSig === this.lastHudSignature) return;
+    this.lastHudSignature = nextSig;
+    this.onHudUpdate(snapshot);
   }
 
   private addTrauma(amount: number): void {
@@ -1449,7 +2182,8 @@ export class KiClashEngine {
   }
 
   private spawnSparks(x: number, y: number, color: string, count: number, speed: number, streak = false): void {
-    for (let i = 0; i < count; i++) {
+    const budgetCount = clampParticleCount(count, this.getParticleScale(), this.world.sparks.length, 130);
+    for (let i = 0; i < budgetCount; i++) {
       const a = Math.random() * Math.PI * 2;
       const s = (0.35 + Math.random() * 0.85) * speed;
       this.world.sparks.push({
@@ -1464,14 +2198,15 @@ export class KiClashEngine {
         streak,
       });
     }
-    if (this.world.sparks.length > 120) {
-      this.world.sparks.splice(0, this.world.sparks.length - 120);
+    if (this.world.sparks.length > 130) {
+      this.world.sparks.splice(0, this.world.sparks.length - 130);
     }
   }
 
   private spawnDust(x: number, y: number, dir: number, count: number): void {
     const theme = ARENA_META[this.world.arenaTheme];
-    for (let i = 0; i < count; i++) {
+    const budgetCount = clampParticleCount(count, this.getParticleScale(), this.world.dustClouds.length, 38);
+    for (let i = 0; i < budgetCount; i++) {
       this.world.dustClouds.push({
         x: x + (Math.random() - 0.5) * 22,
         y: y - 4,
@@ -1483,8 +2218,8 @@ export class KiClashEngine {
         color: i % 2 === 0 ? theme.dustColor : theme.rockColor,
       });
     }
-    if (this.world.dustClouds.length > 36) {
-      this.world.dustClouds.splice(0, this.world.dustClouds.length - 36);
+    if (this.world.dustClouds.length > 38) {
+      this.world.dustClouds.splice(0, this.world.dustClouds.length - 38);
     }
   }
 
@@ -1551,6 +2286,9 @@ export class KiClashEngine {
   }
 
   private spawnAfterimage(f: Fighter, alpha: number): void {
+    const scale = this.getParticleScale();
+    const cap = scale < 0.8 ? 8 : 16;
+    if (scale < 0.8 && this.world.afterimages.length >= cap) return;
     this.world.afterimages.push({
       x: f.x,
       y: f.y,
@@ -1566,13 +2304,15 @@ export class KiClashEngine {
       maxLife: 0.24,
       alpha,
     });
-    if (this.world.afterimages.length > 16) this.world.afterimages.shift();
+    if (this.world.afterimages.length > cap) this.world.afterimages.shift();
   }
 
   private addFloatText(x: number, y: number, text: string, color: string, size = 18): void {
+    const safeX = Math.max(54, Math.min(this.world.w - 54, x));
+    const safeY = Math.max(140, y);
     this.world.floatTexts.push({
-      x,
-      y,
+      x: safeX,
+      y: safeY,
       text,
       color,
       size,
@@ -1595,40 +2335,76 @@ export class KiClashEngine {
     knockVy?: number,
   ): void {
     if (this.world.koBanner || target.state === 'ko') return;
-    const dmg = computeDamage(baseAmount, attacker.powerTimer > 0, isCrit);
+    const perk = ELEMENT_PERKS[attacker.style.key];
+    const modMeta = ROUND_MODIFIER_META[this.world.roundModifier];
+    const overloadCrit = this.world.roundModifier === 'element_overload' ? 0.14 : 0;
+    const effectiveCrit = isCrit || ((perk.critBonus + overloadCrit) > 0 && Math.random() < perk.critBonus + overloadCrit);
+    const dmg = computeDamage(
+      baseAmount,
+      attacker.powerTimer > 0,
+      effectiveCrit,
+      perk.damageMult * modMeta.damageMult,
+    );
     target.hp = Math.max(0, target.hp - dmg);
-    target.hitFlash = 0.14;
+    this.roundFighterDamage[attacker.side] = (this.roundFighterDamage[attacker.side] || 0) + dmg;
+
+    if (!this.desperatePromptSent && !this.world.koBanner && !this.world.bossRaid?.active) {
+      if (this.world.p1.hp <= this.world.p1.maxHp * 0.45 && this.world.p1.hp < this.world.p2.hp - 80) {
+        this.desperatePromptSent = true;
+        this.pushNotif(`${this.world.p1.name} TERDESAK! KETIK BANTU 1!`, '#ef4444');
+      } else if (this.world.p2.hp <= this.world.p2.maxHp * 0.45 && this.world.p2.hp < this.world.p1.hp - 80) {
+        this.desperatePromptSent = true;
+        this.pushNotif(`${this.world.p2.name} TERDESAK! KETIK BANTU 2!`, '#ef4444');
+      }
+    }
+
+    target.hitFlash = effectiveCrit ? 0.17 : 0.14;
     target.action = null;
     target.state = 'hurt';
-    target.stateTimer = isCrit ? 0.36 : 0.22;
+    target.stateTimer = effectiveCrit ? 0.36 : 0.22;
 
     const dir = target.x >= attacker.x ? 1 : -1;
-    target.vx = dir * (knockVx ?? (isCrit ? 290 : 145));
-    target.vy = knockVy ?? (isCrit ? -185 : -55);
+    target.vx = dir * (knockVx ?? (effectiveCrit ? 295 : 145));
+    target.vy = knockVy ?? (effectiveCrit ? -190 : -55);
     target.isAirborne = target.vy < -90 || target.y < this.world.floorY - 8;
-    target.squashX = 0.78;
-    target.squashY = 1.24;
+    target.squashX = 0.76;
+    target.squashY = 1.26;
 
     const hx = typeof cx === 'number' ? cx : (attacker.x + target.x) * 0.5;
     const hy = typeof cy === 'number' ? cy : target.y - 58;
-    this.spawnSparks(hx, hy, isCrit ? '#fde047' : attacker.style.spark, isCrit ? 20 : 10, isCrit ? 275 : 175, true);
-    this.spawnShockRing(hx, hy, isCrit ? '#ffffff' : attacker.style.spark, isCrit ? 64 : 32, isCrit ? 64 : 32, 3.6);
-    this.spawnImpactStar(hx, hy, isCrit ? '#fde047' : attacker.style.spark, isCrit ? 48 : 26, isCrit ? 11 : 7);
-    this.spawnDust(target.x, this.world.floorY, -dir, isCrit ? 4 : 2);
+    this.spawnSparks(
+      hx,
+      hy,
+      effectiveCrit ? '#fde047' : attacker.style.spark,
+      effectiveCrit ? 22 : 11,
+      effectiveCrit ? 285 : 175,
+      true,
+    );
+    this.spawnShockRing(
+      hx,
+      hy,
+      effectiveCrit ? '#ffffff' : attacker.style.spark,
+      effectiveCrit ? 68 : 34,
+      effectiveCrit ? 68 : 34,
+      effectiveCrit ? 4.0 : 3.4,
+    );
+    this.spawnImpactStar(hx, hy, effectiveCrit ? '#fde047' : attacker.style.spark, effectiveCrit ? 52 : 26, effectiveCrit ? 12 : 7);
+    this.spawnDust(target.x, this.world.floorY, -dir, effectiveCrit ? 5 : 2);
     this.addFloatText(
       target.x + (Math.random() - 0.5) * 18,
       target.y - 242,
-      isCrit ? `CRIT -${dmg}` : `-${dmg}`,
-      isCrit ? '#fde047' : '#ffffff',
-      isCrit ? 22 : 18,
+      effectiveCrit ? `CRIT -${dmg}` : `-${dmg}`,
+      effectiveCrit ? '#fde047' : '#ffffff',
+      effectiveCrit ? 23 : 18,
     );
 
-    if (isCrit) {
-      this.world.hitstop = 0.055;
-      this.world.impactFlash = 0.075;
+    if (effectiveCrit) {
+      this.world.hitstop = 0.068;
+      this.world.impactFlash = 0.085;
       this.world.impactFlashInvert = true;
+      this.world.speedLineAlpha = Math.max(this.world.speedLineAlpha, 0.42);
       this.world.floorDamage = advanceFloorDamage(this.world.floorDamage, 5);
-      this.addTrauma(0.68);
+      this.addTrauma(0.72);
       this.spawnExplosionRocks(hx, Math.min(this.world.floorY, hy + 20), 4);
       target.comboCount = 0;
       target.comboTimer = 0;
@@ -1636,15 +2412,42 @@ export class KiClashEngine {
       this.addTrauma(0.24);
     }
 
+    // Apply real Elemental Combat Passives
+    if (perk.burnDuration > 0 && target.hp > 0) {
+      target.burnTimer = perk.burnDuration;
+      target.burnTickCd = Math.min(target.burnTickCd > 0 ? target.burnTickCd : 0.72, 0.72);
+      target.burnAttackerSide = attacker.side;
+    }
+    if (perk.chillDuration > 0 && target.hp > 0) {
+      target.chillTimer = perk.chillDuration;
+      this.spawnSparks(target.x, target.y - 54, '#7dd3fc', 5, 110, false);
+    }
+    if (attacker.style.key === 'amber' && effectiveCrit && target.hp > 0) {
+      target.shockTimer = 0.45;
+      this.spawnLightning(target.x, target.y - 54, '#fde047', 68);
+    }
+    if (perk.lifestealRatio > 0 && attacker.hp < attacker.maxHp) {
+      const healAmt = Math.max(2, Math.round(dmg * perk.lifestealRatio));
+      attacker.hp = Math.min(attacker.maxHp, attacker.hp + healAmt);
+      if (effectiveCrit || healAmt >= 7) {
+        this.addFloatText(attacker.x, attacker.y - 210, `+${healAmt}`, '#34d399', 13);
+      }
+    }
+    if (perk.rageSiphon > 0) {
+      target.rage = clampRage(target.rage - perk.rageSiphon * 0.5);
+      this.gainRage(attacker, perk.rageSiphon, 'VOID SIPHON');
+    }
+
     attacker.comboCount += 1;
     attacker.comboTimer = 2.6;
-    AudioFX.hit(isCrit);
+    AudioFX.hit(effectiveCrit, attacker.comboCount, attacker.style.key);
 
     if (target.hp <= 0) {
       this.handleKO(attacker);
     } else {
-      this.gainRage(attacker, isCrit ? 11 : 7, attacker.name);
-      this.gainRage(target, isCrit ? 18 : 12, target.name);
+      this.gainRage(attacker, effectiveCrit ? 11 : 7, attacker.name);
+      const targetRageGain = target.chillTimer > 0 ? (effectiveCrit ? 13 : 9) : effectiveCrit ? 18 : 12;
+      this.gainRage(target, targetRageGain, target.name);
     }
     this.emitHud();
   }
@@ -1654,54 +2457,155 @@ export class KiClashEngine {
     const loser = winner.side === 'p1' ? this.world.p2 : this.world.p1;
     loser.action = null;
     loser.state = 'ko';
-    loser.vx = -loser.facing * 310;
-    loser.vy = -260;
+    loser.burnTimer = 0;
+    loser.chillTimer = 0;
+    loser.shockTimer = 0;
+    loser.vx = -loser.facing * 320;
+    loser.vy = -275;
 
     winner.action = null;
     winner.state = 'win';
     winner.wins += 1;
     this.leaderboard = recordLeaderboardWin(this.leaderboard, winner.name);
     saveLeaderboard(this.leaderboard);
+    this.addViewerScore(winner.name, 10);
 
     this.world.beamClash = null;
     this.world.ultimateSeq = null;
     this.world.flurryClash = null;
 
-    this.spawnShockRing(loser.x, loser.y - 54, winner.style.spark, 130, 130, 5);
-    this.spawnImpactStar(loser.x, loser.y - 54, '#ffffff', 72, 12);
-    this.spawnSparks(loser.x, loser.y - 54, winner.style.spark, 34, 320, true);
+    this.spawnShockRing(loser.x, loser.y - 54, winner.style.spark, 145, 145, 5.5);
+    this.spawnShockRing(loser.x, loser.y - 54, '#ffffff', 96, 96, 3.2);
+    this.spawnImpactStar(loser.x, loser.y - 54, '#ffffff', 78, 12);
+    this.spawnSparks(loser.x, loser.y - 54, winner.style.spark, 38, 340, true);
     this.spawnExplosionRocks(loser.x, this.world.floorY, 8);
-    this.addCrater(loser.x, 92, 26);
+    this.addCrater(loser.x, 96, 28);
 
-    this.world.koSlowMoTimer = 0.95;
+    this.world.koSlowMoTimer = 1.25;
     this.world.koZoomFocusX = Math.max(80, Math.min(this.world.w - 80, (winner.x + loser.x) * 0.5));
     this.world.koZoomFocusY = Math.min(this.world.floorY - 40, Math.max(180, (winner.y + loser.y) * 0.5 - 32));
-    this.world.hitstop = 0.085;
-    this.world.impactFlash = 0.14;
+    this.world.mangaSlashFlash = 0.28;
+    this.world.mangaSlashAngle = -0.34 - Math.random() * 0.24;
+    this.world.hitstop = 0.11;
+    this.world.impactFlash = 0.16;
     this.world.impactFlashInvert = true;
+    this.world.speedLineAlpha = 0.92;
     this.addTrauma(1.0);
+    AudioFX.finisherSlash();
     AudioFX.koSlowMoBoom();
     AudioFX.impactBoom();
     AudioFX.announce('ko', winner.name);
-    AudioFX.winFanfare();
+
+    const bounty = computeChampionBounty(loser.wins);
+    if (bounty.active) {
+      this.addViewerScore(winner.name, bounty.bountyPoints);
+      winner.hp = Math.min(winner.maxHp, winner.hp + 200);
+      AudioFX.kingSlayerSfx();
+      this.addFloatText(
+        winner.x,
+        winner.y - 256,
+        `PENUMBANG RAJA! +${bounty.bountyPoints} POIN`,
+        '#fde047',
+        16,
+      );
+      this.pushNotif(
+        `BOUNTY CAIR! ${winner.name} tumbangkan ${loser.name} (${loser.wins}x) +${bounty.bountyPoints} Poin!`,
+        '#eab308',
+      );
+    }
+
+    this.roundRecap = buildRoundRecap({
+      winnerName: winner.name,
+      winnerSide: winner.side,
+      winnerWins: winner.wins,
+      fighterDamage: this.roundFighterDamage,
+      p1Name: this.world.p1.name,
+      p2Name: this.world.p2.name,
+      viewerDamage: this.roundViewerDamage,
+      roundGifters: this.roundGifters,
+      overallGifters: this.gifters,
+      chatCounts: this.roundChatCounts,
+    });
 
     this.world.koBanner = {
       text: `${winner.name} WINS!`,
       slide: 0,
-      timer: 2.5,
+      timer: 3.6,
       winnerSide: winner.side,
     };
-    this.pushNotif(`${winner.name} WINS! (${winner.wins} streak)`, '#d97706');
+
+    if (this.tournament?.active) {
+      const { next, champion } = advanceTournamentWinner(this.tournament, winner.name);
+      this.tournament = next;
+      if (champion) {
+        this.addViewerScore(champion, 50);
+        AudioFX.winFanfare();
+        this.pushNotif(`JUARA TURNAMEN: ${champion.toUpperCase()}! (+50 Poin)`, '#eab308');
+        this.world.koBanner = {
+          text: `JUARA: ${champion.toUpperCase()}!`,
+          slide: 0,
+          timer: 4.4,
+          winnerSide: winner.side,
+        };
+      } else {
+        const roundLabel = formatTournamentRoundLabel(next.round, next.maxRounds);
+        const upcoming = getCurrentTournamentMatch(next);
+        this.pushNotif(
+          `TURNAMEN · ${roundLabel}: ${upcoming ? `${upcoming.p1} vs ${upcoming.p2}` : 'Lanjut!'}`,
+          '#f59e0b',
+        );
+      }
+    } else {
+      this.pushNotif(`${winner.name} FINISHER KO! (${winner.wins} streak)`, '#d97706');
+    }
     this.emitHud();
   }
 
   private nextMatch(): void {
+    this.world.assistStrikers = [];
+    this.roundFighterDamage = { p1: 0, p2: 0 };
+    this.roundViewerDamage = {};
+    this.roundChatCounts = {};
+    this.teamBurstState = createTeamChatBurstState();
+    this.lastElementBySide = {};
+    this.roundGifters = [];
+    this.roundRecap = null;
+    this.desperatePromptSent = false;
+
+    if (this.tournament?.active) {
+      const nextMatch = getCurrentTournamentMatch(this.tournament);
+      if (nextMatch) {
+        this.roundsPlayed += 1;
+        this.applyTournamentMatch(nextMatch);
+        const prevTheme = this.world.arenaTheme;
+        const autoNext = pickNextArenaTheme(prevTheme, this.settings.arenaMode);
+        const hasArenaVotes = Object.values(this.arenaVotes).some((c) => (c || 0) > 0);
+        this.world.arenaTheme = hasArenaVotes
+          ? pickWinningArenaVote(this.arenaVotes, autoNext)
+          : autoNext;
+        this.arenaVotes = {};
+        this.world.floorDamage = 0;
+        this.world.koSlowMoTimer = 0;
+        this.world.mangaSlashFlash = 0;
+        this.world.arenaEvent = null;
+        this.world.meteors = [];
+        this.world.craters = [];
+        const label = formatTournamentRoundLabel(this.tournament.round, this.tournament.maxRounds);
+        this.pushNotif(`${label}: ${nextMatch.p1} VS ${nextMatch.p2}!`, '#f59e0b');
+        this.emitHud();
+        return;
+      }
+    } else if (this.tournament && this.tournament.champion) {
+      this.tournament = null;
+    }
+
     this.queue = ensureQueueSize(this.queue, 6);
     const nextName = this.queue.shift() || 'Raka';
     const nextKey = nextName.toLowerCase();
     const { w, floorY, koBanner } = this.world;
     const loserSide: FighterSide = koBanner && koBanner.winnerSide === 'p1' ? 'p2' : 'p1';
     const survivor = loserSide === 'p2' ? this.world.p1 : this.world.p2;
+    const targetMaxHp = sanitizeFighterMaxHp(this.settings.fighterMaxHp);
 
     const existingStyle = this.viewerStyles.get(nextKey);
     const nextStyle: FighterStyleKey =
@@ -1717,8 +2621,33 @@ export class KiClashEngine {
       this.claimedSides.delete(loserSide);
     }
 
+    this.roundsPlayed += 1;
+    const nextMod = pickNextRoundModifier(this.roundsPlayed, this.world.roundModifier);
+    this.world.roundModifier = nextMod;
+    const modMeta = ROUND_MODIFIER_META[nextMod];
+
+    const challenger = makeFighter(
+      loserSide,
+      nextName,
+      0,
+      nextStyle,
+      w,
+      floorY,
+      targetMaxHp,
+    );
+    challenger.hueShift = nextHueShift;
+    if (modMeta.hpStartRatio < 1) {
+      challenger.hp = Math.max(120, Math.round(challenger.maxHp * modMeta.hpStartRatio));
+      challenger.displayHp = challenger.hp;
+    }
+
     if (loserSide === 'p2') {
-      this.world.p1.hp = Math.min(this.world.p1.maxHp, this.world.p1.hp + 300);
+      this.world.p1.maxHp = targetMaxHp;
+      const healed = Math.min(targetMaxHp, this.world.p1.hp + Math.round(targetMaxHp * 0.3));
+      this.world.p1.hp =
+        modMeta.hpStartRatio < 1
+          ? Math.min(healed, Math.max(120, Math.round(targetMaxHp * modMeta.hpStartRatio)))
+          : healed;
       this.world.p1.displayHp = this.world.p1.hp;
       this.world.p1.state = 'idle';
       this.world.p1.action = null;
@@ -1728,11 +2657,14 @@ export class KiClashEngine {
       this.world.p1.y = floorY;
       this.world.p1.vx = 0;
       this.world.p1.vy = 0;
-      const challenger = makeFighter('p2', nextName, 0, nextStyle, w, floorY);
-      challenger.hueShift = nextHueShift;
       this.world.p2 = challenger;
     } else {
-      this.world.p2.hp = Math.min(this.world.p2.maxHp, this.world.p2.hp + 300);
+      this.world.p2.maxHp = targetMaxHp;
+      const healed = Math.min(targetMaxHp, this.world.p2.hp + Math.round(targetMaxHp * 0.3));
+      this.world.p2.hp =
+        modMeta.hpStartRatio < 1
+          ? Math.min(healed, Math.max(120, Math.round(targetMaxHp * modMeta.hpStartRatio)))
+          : healed;
       this.world.p2.displayHp = this.world.p2.hp;
       this.world.p2.state = 'idle';
       this.world.p2.action = null;
@@ -1742,16 +2674,22 @@ export class KiClashEngine {
       this.world.p2.y = floorY;
       this.world.p2.vx = 0;
       this.world.p2.vy = 0;
-      const challenger = makeFighter('p1', nextName, 0, nextStyle, w, floorY);
-      challenger.hueShift = nextHueShift;
       this.world.p1 = challenger;
     }
 
     const prevTheme = this.world.arenaTheme;
-    const nextTheme = pickNextArenaTheme(prevTheme, this.settings.arenaMode);
+    const autoNext = pickNextArenaTheme(prevTheme, this.settings.arenaMode);
+    const hasArenaVotes = Object.values(this.arenaVotes).some((c) => (c || 0) > 0);
+    const nextTheme = hasArenaVotes
+      ? pickWinningArenaVote(this.arenaVotes, autoNext)
+      : autoNext;
+    this.arenaVotes = {};
     this.world.arenaTheme = nextTheme;
     this.world.floorDamage = 0;
     this.world.koSlowMoTimer = 0;
+    this.world.mangaSlashFlash = 0;
+    this.world.arenaEvent = null;
+    this.world.meteors = [];
     this.world.craters = [];
     this.world.koBanner = null;
     this.world.transformSeq = null;
@@ -1763,11 +2701,21 @@ export class KiClashEngine {
     this.world.ultimateSeq = null;
     this.votes = { p1: 0, p2: 0 };
     this.pushNotif(`${nextName} (${STYLE_DISPLAY_NAMES[nextStyle]}) masuk!`, '#2563eb');
+    if (nextMod !== 'normal') {
+      this.pushNotif(`${modMeta.label}: ${modMeta.description}`, modMeta.badgeBg);
+    }
+    const champBounty = computeChampionBounty(survivor.wins);
+    if (champBounty.active) {
+      this.pushNotif(
+        `${champBounty.tierLabel}: ${survivor.name} (${survivor.wins}x) · Bounty +${champBounty.bountyPoints} Poin!`,
+        '#d97706',
+      );
+    }
     if (nextTheme !== prevTheme) {
       this.pushNotif(`ARENA: ${ARENA_META[nextTheme].name.toUpperCase()}!`, '#0284c7');
     }
-    this.roundsPlayed += 1;
-    if (this.settings.autoBossRaid && !this.world.bossRaid && this.roundsPlayed % 3 === 0) {
+    const bossInterval = sanitizeBossInterval(this.settings.bossAutoInterval);
+    if (this.settings.autoBossRaid && !this.world.bossRaid && this.roundsPlayed % bossInterval === 0) {
       const tId = window.setTimeout(() => {
         this.startBossRaid();
       }, 1600);
@@ -1914,8 +2862,9 @@ export class KiClashEngine {
     this.addFloatText(hitX, hitY - 14, `${sender} -${damage}!`, isHeavy ? '#fde047' : '#e0e7ff', isHeavy ? 20 : 15);
     this.world.floorDamage = advanceFloorDamage(this.world.floorDamage, isHeavy ? 4 : 1.5);
     this.addTrauma(isHeavy ? 0.42 : 0.16);
+    this.addViewerScore(sender, isHeavy ? 3 : 1);
 
-    AudioFX.hit(isHeavy);
+    AudioFX.hit(isHeavy, 2);
 
     // Vanguard fighter animation reaction (skip KO'd fighters)
     const alive = [this.world.p1, this.world.p2].filter((f) => f.state !== 'ko');
@@ -2003,6 +2952,37 @@ export class KiClashEngine {
     if (f.vanishFlash > 0) f.vanishFlash -= dt;
     if (f.transformFlash > 0) f.transformFlash = Math.max(0, f.transformFlash - dt);
     if (f.powerTimer > 0) f.powerTimer = Math.max(0, f.powerTimer - dt);
+    if (f.shockTimer > 0) {
+      f.shockTimer = Math.max(0, f.shockTimer - dt);
+      if (Math.random() < 0.28) {
+        this.spawnLightning(f.x, f.y - 54, '#fde047', 42);
+      }
+    }
+    if (f.chillTimer > 0) {
+      f.chillTimer = Math.max(0, f.chillTimer - dt);
+      if (Math.random() < 0.22) {
+        this.spawnSparks(f.x + (Math.random() - 0.5) * 26, f.y - 46 - Math.random() * 24, '#7dd3fc', 1, 45, false);
+      }
+    }
+    if (f.burnTimer > 0 && f.state !== 'ko' && !this.world.koBanner) {
+      f.burnTimer = Math.max(0, f.burnTimer - dt);
+      f.burnTickCd -= dt;
+      if (Math.random() < 0.28) {
+        this.spawnSparks(f.x + (Math.random() - 0.5) * 28, f.y - 48 - Math.random() * 26, '#fb923c', 1, 65, true);
+      }
+      if (f.burnTickCd <= 0) {
+        f.burnTickCd = 0.85;
+        const burnOwner = f.burnAttackerSide === 'p1' ? this.world.p1 : f.burnAttackerSide === 'p2' ? this.world.p2 : opp;
+        const burnPerk = ELEMENT_PERKS[burnOwner.style.key];
+        const burnDmg = Math.max(8, burnPerk.burnDps || 14);
+        f.hp = Math.max(0, f.hp - burnDmg);
+        this.spawnSparks(f.x, f.y - 54, '#fb923c', 7, 130, true);
+        this.addFloatText(f.x + (Math.random() - 0.5) * 14, f.y - 208, `BURN -${burnDmg}`, '#fb923c', 14);
+        if (f.hp <= 0) {
+          this.handleKO(burnOwner);
+        }
+      }
+    }
     if (f.comboTimer > 0) {
       f.comboTimer -= dt;
       if (f.comboTimer <= 0 && f.comboCount > 0) {
@@ -2341,7 +3321,9 @@ export class KiClashEngine {
       return;
     }
 
-    f.aiCd -= dt;
+    const selfPerk = ELEMENT_PERKS[f.style.key];
+    const tempoScale = selfPerk.tempoMult * (f.chillTimer > 0 ? 0.72 : 1.0);
+    f.aiCd -= dt * tempoScale;
     const dist = Math.abs(opp.x - f.x);
     if (f.aiCd <= 0) {
       const roll = Math.random();
@@ -2438,6 +3420,9 @@ export class KiClashEngine {
 
     if (this.world.impactFlash > 0) {
       this.world.impactFlash = Math.max(0, this.world.impactFlash - rawDt);
+    }
+    if (this.world.mangaSlashFlash > 0) {
+      this.world.mangaSlashFlash = Math.max(0, this.world.mangaSlashFlash - rawDt);
     }
     this.world.speedLineAlpha = Math.max(0, this.world.speedLineAlpha - rawDt * 1.4);
 
@@ -3112,6 +4097,145 @@ export class KiClashEngine {
       }
     }
 
+    // Random Arena Events (Hujan Orb / Badai Meteor / Badai Ki)
+    if (!this.world.koBanner && !this.world.beamClash && !this.world.ultimateSeq) {
+      if (this.world.arenaEvent) {
+        const ev = this.world.arenaEvent;
+        ev.timer -= dt;
+        ev.spawnCd -= dt;
+        if (ev.spawnCd <= 0) {
+          if (ev.type === 'orb_rain') {
+            ev.spawnCd = 0.9;
+            this.spawnArenaOrb(undefined, 4);
+          } else if (ev.type === 'meteor_storm') {
+            ev.spawnCd = 0.62;
+            const targetX = w * (0.16 + Math.random() * 0.68);
+            const driftX = (Math.random() - 0.5) * 90;
+            this.world.meteors.push({
+              id: this.meteorIdCounter++,
+              x: targetX - driftX * 0.55,
+              y: -30,
+              startY: -30,
+              targetY: floorY,
+              vx: driftX * 1.1,
+              vy: 640 + Math.random() * 140,
+              radius: 13 + Math.random() * 4,
+              life: 1.5,
+              maxLife: 1.5,
+              impacted: false,
+            });
+          } else {
+            ev.spawnCd = 0.58;
+            for (const f of [p1, p2]) {
+              if (f.state !== 'ko') {
+                this.gainRage(f, 9, 'BADAI KI');
+                this.spawnLightning(f.x, f.y - 62, '#facc15', 56);
+                this.spawnSparks(f.x, f.y - 54, '#fde047', 6, 150, true);
+              }
+            }
+          }
+        }
+        if (ev.timer <= 0) {
+          this.world.arenaEvent = null;
+          this.emitHud();
+        }
+      } else {
+        this.arenaEventTimer -= dt;
+        if (this.arenaEventTimer <= 0) {
+          this.triggerArenaEvent();
+        }
+      }
+    }
+
+    for (let i = this.world.meteors.length - 1; i >= 0; i--) {
+      const m = this.world.meteors[i];
+      m.x += m.vx * dt;
+      m.y += m.vy * dt;
+      m.life -= dt;
+      if (!m.impacted && m.y >= m.targetY) {
+        m.impacted = true;
+        AudioFX.meteorImpact();
+        this.spawnShockRing(m.x, floorY, '#fb923c', 74, 20, 3.2);
+        this.spawnSparks(m.x, floorY - 12, '#fde047', 16, 230, true);
+        this.spawnExplosionRocks(m.x, floorY, 4);
+        this.addCrater(m.x, 48, 8);
+        this.addTrauma(0.32);
+        if (this.world.bossRaid && this.world.bossRaid.active && this.world.bossRaid.hp > 0) {
+          if (Math.abs(m.x - this.world.bossRaid.x) < 95) {
+            this.attackBossRaid('METEOR', 180, 'ultimate');
+          }
+        } else {
+          for (const target of [p1, p2]) {
+            if (target.state !== 'ko' && Math.abs(target.x - m.x) < 52 && target.y > floorY - 95) {
+              const dmg = Math.min(target.hp - 1, 55);
+              if (dmg > 0) {
+                target.hp = Math.max(1, target.hp - dmg);
+                target.hitFlash = 0.14;
+                target.vy = -170;
+                target.vx = (target.x >= m.x ? 1 : -1) * 145;
+                this.addFloatText(target.x, target.y - 118, `METEOR -${dmg}`, '#fb923c', 16);
+              }
+            }
+          }
+        }
+        this.world.meteors.splice(i, 1);
+      } else if (m.life <= 0) {
+        this.world.meteors.splice(i, 1);
+      }
+    }
+
+    // Assist Striker animation & combat slash impact
+    for (let i = this.world.assistStrikers.length - 1; i >= 0; i--) {
+      const st = this.world.assistStrikers[i];
+      st.timer -= dt;
+      const progress = 1 - Math.max(0, st.timer / st.maxTimer);
+      st.x += (st.targetX - st.x) * Math.min(1, dt * 14);
+      if (progress >= 0.42 && !st.slashDone) {
+        st.slashDone = true;
+        const opp = st.side === 'p1' ? p2 : p1;
+        this.spawnShockRing(st.x, floorY - 50, '#38bdf8', 56, 56, 3);
+        this.spawnSparks(st.x, floorY - 50, '#38bdf8', 12, 190, true);
+        this.addTrauma(0.24);
+        if (opp.state !== 'ko') {
+          opp.hp = Math.max(0, opp.hp - 45);
+          opp.hitFlash = 0.16;
+          this.addFloatText(opp.x, opp.y - 82, 'ASSIST SLASH -45', '#38bdf8', 14);
+          if (opp.hp <= 0) {
+            const ally = st.side === 'p1' ? p1 : p2;
+            this.handleKO(ally);
+          }
+        }
+      }
+      if (st.timer <= 0) {
+        this.world.assistStrikers.splice(i, 1);
+      }
+    }
+
+    // Contextual Idle Auto-Crowd simulation (when chat is inactive for 8s)
+    if (this.settings.autoCrowdEnabled && !this.world.koBanner) {
+      const idleSec = (Date.now() - this.lastRealInteractionAt) / 1000;
+      if (idleSec >= 8) {
+        this.autoCrowdIdleActive = true;
+        this.autoCrowdTimer -= dt;
+        if (this.autoCrowdTimer <= 0) {
+          this.autoCrowdTimer = 3.2 + Math.random() * 2.8;
+          const p1Ratio = p1.maxHp > 0 ? p1.hp / p1.maxHp : 1;
+          const p2Ratio = p2.maxHp > 0 ? p2.hp / p2.maxHp : 1;
+          const msg = pickAutoCrowdMessage({
+            p1HpRatio: p1Ratio,
+            p2HpRatio: p2Ratio,
+            beamActive: Boolean(this.world.beamClash),
+            bossActive: Boolean(this.world.bossRaid?.active),
+          });
+          this.handleChatMessage(msg.user, msg.text, true);
+        }
+      } else {
+        this.autoCrowdIdleActive = false;
+      }
+    } else {
+      this.autoCrowdIdleActive = false;
+    }
+
     if (this.world.transformSeq) {
       this.world.transformSeq.timer -= dt;
       if (this.world.transformSeq.timer <= 0) {
@@ -3189,7 +4313,13 @@ export class KiClashEngine {
     this.hudTimer -= dt;
     if (this.hudTimer <= 0) {
       this.hudTimer = 0.25;
-      if (this.world.beamClash || this.world.transformSeq || p1.comboCount > 0 || p2.comboCount > 0) {
+      if (
+        this.world.beamClash ||
+        this.world.transformSeq ||
+        this.world.arenaEvent ||
+        p1.comboCount > 0 ||
+        p2.comboCount > 0
+      ) {
         this.emitHud();
       }
     }

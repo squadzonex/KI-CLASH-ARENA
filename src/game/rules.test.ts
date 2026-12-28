@@ -3,30 +3,59 @@ import assert from 'node:assert/strict';
 import {
   ALL_ARENA_THEMES,
   ALL_STYLE_KEYS,
+  ARENA_EVENT_META,
   ARENA_META,
   BOSS_ATTACK_META,
+  BOSS_INTERVAL_OPTIONS,
   BOSS_PHASE_META,
   DEFAULT_GIFT_MAPPINGS,
+  DEFAULT_STUDIO_SETTINGS,
+  ELEMENT_PERKS,
+  FIGHTER_HP_OPTIONS,
+  ROUND_MODIFIER_META,
   STYLE_DISPLAY_NAMES,
   SUPER_FORMS,
   ULTIMATE_MOVES,
+  VIEWER_RANKS,
   addChallengerToQueue,
   advanceChatHype,
   advanceFloorDamage,
+  advanceGiftGoal,
   advanceLikeGoal,
+  advanceTournamentWinner,
+  awardViewerPoints,
+  buildRoundRecap,
   clampBeamRatio,
   clampDt,
+  clampParticleCount,
   clampRage,
   colorForName,
-  computeDamage,
-  computeTimeScale,
   computeBossPhase,
+  computeChampionBounty,
+  computeDamage,
+  computeHudSignature,
+  computeOptimalDpr,
+  computeRoundsUntilBoss,
+  computeTimeScale,
+  computeViewerTitle,
+  createTeamChatBurstState,
+  createTournamentBracket,
+  detectElementalReaction,
   ensureQueueSize,
+  evaluateAssistNeed,
+  formatAnnouncerLine,
+  formatTournamentRoundLabel,
+  getAnnouncerPriority,
+  getCurrentTournamentMatch,
   getTopGifters,
   getTopLeaderboard,
   getTopRaidersList,
+  getTopSupporters,
+  getViewerRank,
   initBossRaidState,
+  isChatMessageClean,
   isFighterEnraged,
+  isSpamBlocked,
   isTopGifter,
   isValidWsUrl,
   layoutNameplates,
@@ -34,21 +63,36 @@ import {
   parseElementFromChat,
   parseIncomingEvent,
   parseLiveStudioParams,
+  registerReturningViewer,
   parseTeamVoteFromChat,
+  pickAutoCrowdMessage,
   pickHueShiftForViewer,
   pickNextArenaTheme,
   pickNextBossAttack,
   pickNextMeleeAction,
+  pickNextRoundModifier,
+  pickRandomArenaEvent,
   pickStyleForViewer,
+  pickWinningArenaVote,
+  recordTeamChatBurst,
   pushBeamRatio,
   recordBossRaidDamage,
   recordGifterContribution,
   recordLeaderboardWin,
+  recordRoundDamage,
+  normalizeChatCommandText,
   resolveBeamWinner,
+  resolveChatSpamCooldownMs,
   resolveChatRaidDamage,
   resolveGiftAction,
   resolveGiftRaidDamage,
+  resolveSuperSpritePose,
+  sanitizeBossInterval,
+  sanitizeFighterMaxHp,
+  sanitizeGiftGoalTarget,
   sanitizeViewerName,
+  shouldResumeAudioContext,
+  shouldThrottleSfx,
 } from './rules';
 
 test('sanitizeViewerName trims whitespace, strips newlines, and caps length', () => {
@@ -308,10 +352,10 @@ test('advanceFloorDamage clamps 0..100 and computeTimeScale produces smooth KO s
   assert.equal(advanceFloorDamage(20, -10), 20);
 
   assert.equal(computeTimeScale(0), 1);
-  assert.equal(computeTimeScale(0.95), 0.22);
-  assert.equal(computeTimeScale(0.3), 0.22);
-  const midRamp = computeTimeScale(0.125);
-  assert.ok(midRamp > 0.22 && midRamp < 1);
+  assert.equal(computeTimeScale(1.1), 0.18);
+  assert.equal(computeTimeScale(0.45), 0.18);
+  const midRamp = computeTimeScale(0.175);
+  assert.ok(midRamp > 0.18 && midRamp < 1);
 });
 
 test('Boss Raid state initialization and phase computation', () => {
@@ -471,5 +515,628 @@ test('layoutNameplates prevents overlap between fighters, UP NEXT, and TOP WINNE
   assert.ok(res.p1.y >= 142 && res.p2.y >= 142, 'nameplates stay below UP NEXT');
   assert.ok(res.p1.x >= 134, 'left nameplate clears TOP WINNERS panel when bands overlap');
 });
+
+test('ELEMENT_PERKS defines real combat passives for all 6 styles and scales computeDamage', () => {
+  for (const key of ALL_STYLE_KEYS) {
+    const p = ELEMENT_PERKS[key];
+    assert.ok(p.shortBadge.length >= 2);
+    assert.ok(p.perkName.length > 0);
+    assert.ok(p.damageMult >= 1.0);
+  }
+  assert.ok(ELEMENT_PERKS.solar.burnDps > 0 && ELEMENT_PERKS.crimson.burnDps > ELEMENT_PERKS.solar.burnDps);
+  assert.ok(ELEMENT_PERKS.azure.chillDuration > 0);
+  assert.ok(ELEMENT_PERKS.amber.critBonus > 0);
+  assert.ok(ELEMENT_PERKS.emerald.lifestealRatio > 0 && ELEMENT_PERKS.emerald.tempoMult > 1);
+  assert.ok(ELEMENT_PERKS.violet.rageSiphon > 0 && ELEMENT_PERKS.violet.damageMult > 1.05);
+
+  assert.equal(computeDamage(100, false, false, ELEMENT_PERKS.violet.damageMult), 112);
+});
+
+test('viewer ranks and auto Boss Raid countdown track progression cleanly', () => {
+  assert.equal(VIEWER_RANKS.length, 5);
+  assert.equal(getViewerRank(0).label, 'PEMULA');
+  assert.equal(getViewerRank(3).label, 'PETARUNG');
+  assert.equal(getViewerRank(8).label, 'KSATRIA');
+  assert.equal(getViewerRank(16).label, 'MASTER');
+  assert.equal(getViewerRank(35).label, 'LEGEND');
+
+  let pts = awardViewerPoints({}, 'Bima', 3);
+  pts = awardViewerPoints(pts, 'bima', 5);
+  assert.equal(pts.bima, 8);
+  assert.equal(getViewerRank(pts.bima).label, 'KSATRIA');
+
+  assert.equal(computeRoundsUntilBoss(0, true), 3);
+  assert.equal(computeRoundsUntilBoss(1, true), 2);
+  assert.equal(computeRoundsUntilBoss(2, true), 1);
+  assert.equal(computeRoundsUntilBoss(3, true), 3);
+  assert.equal(computeRoundsUntilBoss(2, false), null);
+});
+
+test('champion bounty, round modifiers, arena events, and host interval/HP sanitization work accurately', () => {
+  assert.deepEqual(computeChampionBounty(1), { active: false, bountyPoints: 0, tierLabel: '' });
+  assert.deepEqual(computeChampionBounty(2), { active: true, bountyPoints: 10, tierLabel: 'JUARA BERTAHAN' });
+  assert.deepEqual(computeChampionBounty(3), { active: true, bountyPoints: 15, tierLabel: 'RAJA ARENA' });
+  assert.deepEqual(computeChampionBounty(5), { active: true, bountyPoints: 25, tierLabel: 'RAJA TAK TERKALAHKAN' });
+  assert.equal(computeChampionBounty(20).bountyPoints, 40);
+
+  assert.equal(pickNextRoundModifier(0, 'double_rage', () => 0.9), 'normal');
+  assert.equal(pickNextRoundModifier(2, 'normal', () => 0.1), 'normal');
+  const mod1 = pickNextRoundModifier(2, 'double_rage', () => 0.75);
+  assert.notEqual(mod1, 'double_rage');
+  assert.notEqual(mod1, 'normal');
+  assert.equal(ROUND_MODIFIER_META.double_rage.rageGainMult, 2);
+  assert.equal(ROUND_MODIFIER_META.sudden_death.hpStartRatio, 0.6);
+  assert.ok(ROUND_MODIFIER_META.element_overload.damageMult > 1.15);
+
+  const ev1 = pickRandomArenaEvent('orb_rain', () => 0.1);
+  const ev2 = pickRandomArenaEvent('meteor_storm', () => 0.8);
+  assert.notEqual(ev1, 'orb_rain');
+  assert.notEqual(ev2, 'meteor_storm');
+  assert.ok(ARENA_EVENT_META.meteor_storm.duration > 0);
+  assert.ok(ARENA_EVENT_META.orb_rain.label.length > 0);
+  assert.ok(ARENA_EVENT_META.ki_surge.label.length > 0);
+
+  assert.deepEqual([...BOSS_INTERVAL_OPTIONS], [2, 3, 5, 8]);
+  assert.deepEqual([...FIGHTER_HP_OPTIONS], [600, 1000, 1500, 2000]);
+  assert.equal(sanitizeBossInterval(5), 5);
+  assert.equal(sanitizeBossInterval(-1), 3);
+  assert.equal(sanitizeFighterMaxHp(1500), 1500);
+  assert.equal(sanitizeFighterMaxHp(100), 1000);
+  assert.equal(computeRoundsUntilBoss(1, true, 5), 4);
+  assert.equal(computeRoundsUntilBoss(4, true, 5), 1);
+  assert.equal(computeRoundsUntilBoss(0, true, 2), 2);
+});
+
+test('resolveSuperSpritePose keeps enraged fighters on super-hair sprites for every pose', () => {
+  for (const style of ALL_STYLE_KEYS) {
+    assert.equal(resolveSuperSpritePose(style, 'walk'), 'idle');
+    assert.equal(resolveSuperSpritePose(style, 'jump'), 'idle');
+    assert.equal(resolveSuperSpritePose(style, 'punch_l'), 'attack');
+    assert.equal(resolveSuperSpritePose(style, 'kick_l'), 'kick');
+    assert.equal(resolveSuperSpritePose(style, 'beam'), 'beam');
+    assert.equal(resolveSuperSpritePose(style, 'hurt'), 'hurt');
+  }
+  assert.equal(resolveSuperSpritePose('emerald', 'uppercut'), 'uppercut');
+  assert.equal(resolveSuperSpritePose('crimson', 'uppercut'), 'uppercut');
+  assert.equal(resolveSuperSpritePose('amber', 'uppercut'), 'uppercut');
+  assert.equal(resolveSuperSpritePose('solar', 'uppercut'), 'attack');
+  assert.equal(resolveSuperSpritePose('azure', 'uppercut'), 'attack');
+  assert.equal(resolveSuperSpritePose('violet', 'uppercut'), 'attack');
+});
+
+test('performance helpers: adaptive quality default, particle budgets, SFX throttle, and HUD diff signature', () => {
+  assert.equal(DEFAULT_STUDIO_SETTINGS.adaptiveQuality, true);
+
+  // Particle clamping scales cleanly and enforces ceiling
+  assert.equal(clampParticleCount(10, 1, 0, 130), 10);
+  assert.equal(clampParticleCount(10, 0.5, 0, 130), 5);
+  assert.equal(clampParticleCount(10, 1, 127, 130), 3);
+  assert.equal(clampParticleCount(10, 1, 130, 130), 0);
+
+  // SFX cooldown throttling
+  assert.equal(shouldThrottleSfx(0, 1000, 50), false);
+  assert.equal(shouldThrottleSfx(1000, 1030, 50), true);
+  assert.equal(shouldThrottleSfx(1000, 1060, 50), false);
+
+  const baseHud = {
+    queue: ['Sora', 'Ruby'],
+    leaderboard: [{ name: 'Kairo', wins: 3 }],
+    topGifters: [{ name: 'Sultan', coins: 100, gifts: 1 }],
+    topSupporters: [{ name: 'Dina', count: 5 }],
+    notifs: [{ id: 1, text: 'Duel!', bg: '#334155' }],
+    chatLogs: [{ id: 1, user: 'Rizky', text: 'gas', color: '#fb923c' }],
+    spotlight: null,
+    commanderWelcome: null,
+    returningBanner: null,
+    tournament: null,
+    transformCutin: null,
+    votes: { p1: 1, p2: 2 },
+    likeGoal: { current: 20, target: 100, combosTriggered: 0 },
+    chatHype: { current: 3, target: 8, burstsTriggered: 0 },
+    beamActive: false,
+    beamPhase: 'none' as const,
+    beamRatio: 0.5,
+    flurryActive: false,
+    ultimateActive: false,
+    ultimateLabel: null,
+    p1Name: 'Kairo',
+    p2Name: 'Freya',
+    p1Style: 'solar' as const,
+    p2Style: 'emerald' as const,
+    p1Hp: 900,
+    p2Hp: 850,
+    p1MaxHp: 1000,
+    p2MaxHp: 1000,
+    p1Rage: 30,
+    p2Rage: 45,
+    p1Super: false,
+    p2Super: false,
+    p1Combo: 2,
+    p2Combo: 0,
+    p1Wins: 1,
+    p2Wins: 2,
+    arenaTheme: 'canyon' as const,
+    floorDamage: 12,
+    roundsToNextBoss: 2,
+    roundModifier: 'normal' as const,
+    championBounty: null,
+    arenaEvent: null,
+    koFinisherActive: false,
+    bossRaid: null,
+    winnerText: null,
+    giftGoal: { current: 20, target: 200, milestonesTriggered: 0 },
+    autoCrowdIdleActive: false,
+    roundRecap: null,
+  };
+
+  const sig1 = computeHudSignature(baseHud);
+  const sig2 = computeHudSignature({ ...baseHud, queue: [...baseHud.queue] });
+  assert.equal(sig1, sig2);
+
+  const sigHpChanged = computeHudSignature({ ...baseHud, p1Hp: 899 });
+  assert.notEqual(sig1, sigHpChanged);
+
+  const sigBeamMoved = computeHudSignature({ ...baseHud, beamActive: true, beamPhase: 'firing', beamRatio: 0.58 });
+  assert.notEqual(sig1, sigBeamMoved);
+
+  const sigGiftGoalMoved = computeHudSignature({
+    ...baseHud,
+    giftGoal: { current: 35, target: 200, milestonesTriggered: 0 },
+  });
+  assert.notEqual(sig1, sigGiftGoalMoved);
+
+  const sigArenaVoted = computeHudSignature({
+    ...baseHud,
+    arenaVotes: { temple: 2 },
+  });
+  assert.notEqual(sig1, sigArenaVoted);
+
+  const sigSupporterMoved = computeHudSignature({
+    ...baseHud,
+    topSupporters: [{ name: 'Dina', count: 6 }],
+  });
+  assert.notEqual(sig1, sigSupporterMoved);
+
+  const sigTourneyChanged = computeHudSignature({
+    ...baseHud,
+    tournament: createTournamentBracket(['A', 'B', 'C', 'D'], 4),
+  });
+  assert.notEqual(sig1, sigTourneyChanged);
+
+  const sigReturningShown = computeHudSignature({
+    ...baseHud,
+    returningBanner: { id: 7, name: 'Bima', visits: 3, totalChats: 22 },
+  });
+  assert.notEqual(sig1, sigReturningShown);
+});
+
+test('sanitizeGiftGoalTarget enforces numeric limits and falls back to default 200', () => {
+  assert.equal(sanitizeGiftGoalTarget(200), 200);
+  assert.equal(sanitizeGiftGoalTarget(50), 50);
+  assert.equal(sanitizeGiftGoalTarget('350'), 350);
+  assert.equal(sanitizeGiftGoalTarget(5), 200); // below min 20 falls back to default 200
+  assert.equal(sanitizeGiftGoalTarget(999999), 50000); // max clamped
+  assert.equal(sanitizeGiftGoalTarget(NaN), 200);
+  assert.equal(sanitizeGiftGoalTarget('invalid'), 200);
+});
+
+test('advanceGiftGoal increments coins and triggers milestones when reaching target', () => {
+  const initial = { current: 150, target: 200, milestonesTriggered: 0 };
+  const step1 = advanceGiftGoal(initial, 30);
+  assert.equal(step1.next.current, 180);
+  assert.equal(step1.next.target, 200);
+  assert.equal(step1.triggered, false);
+
+  // Crosses threshold with leftover
+  const step2 = advanceGiftGoal(step1.next, 50);
+  assert.equal(step2.next.current, 30);
+  assert.equal(step2.next.target, 200);
+  assert.equal(step2.next.milestonesTriggered, 1);
+  assert.equal(step2.triggered, true);
+
+  // Large gift crossing multiple milestones at once
+  const step3 = advanceGiftGoal({ current: 0, target: 100, milestonesTriggered: 0 }, 250);
+  assert.equal(step3.next.current, 50);
+  assert.equal(step3.next.milestonesTriggered, 2);
+  assert.equal(step3.triggered, true);
+});
+
+test('evaluateAssistNeed detects urgent team conditions based on low HP or significant deficit', () => {
+  // Both full HP -> not urgent
+  const normal = evaluateAssistNeed(1000, 1000, 1000, 1000);
+  assert.equal(normal.urgent, false);
+  assert.equal(normal.healAmount, 35);
+
+  // Self drops below 55%
+  const lowHp = evaluateAssistNeed(500, 1000, 900, 1000);
+  assert.equal(lowHp.urgent, true);
+  assert.equal(lowHp.healAmount, 115);
+  assert.equal(lowHp.damageAmount, 95);
+  assert.equal(lowHp.rageBonus, 20);
+
+  // Deficit >= 15% even if above 55%
+  const deficit = evaluateAssistNeed(600, 1000, 800, 1000);
+  assert.equal(deficit.urgent, true);
+});
+
+test('recordRoundDamage aggregates viewer contributions cleanly', () => {
+  let entries: Record<string, any> = {};
+
+  entries = recordRoundDamage(entries, 'Rizky', 120, 'p1');
+  entries = recordRoundDamage(entries, 'Rizky', 80, 'p1');
+  entries = recordRoundDamage(entries, 'Budi', 200, 'p2');
+
+  assert.equal(entries['rizky'].damage, 200);
+  assert.equal(entries['rizky'].actions, 2);
+  assert.equal(entries['rizky'].side, 'p1');
+  assert.equal(entries['budi'].damage, 200);
+  assert.equal(entries['budi'].actions, 1);
+  assert.equal(entries['budi'].side, 'p2');
+});
+
+test('buildRoundRecap calculates MVP, top damage dealer, and top gifter', () => {
+  const recap = buildRoundRecap({
+    winnerName: 'Kairo',
+    winnerSide: 'p1',
+    winnerWins: 3,
+    fighterDamage: { p1: 850, p2: 600 },
+    p1Name: 'Kairo',
+    p2Name: 'Ruby',
+    viewerDamage: {
+      budi: { name: 'Budi', damage: 300, actions: 3, side: 'p1' },
+      siti: { name: 'Siti', damage: 150, actions: 2, side: 'p1' },
+      rian: { name: 'Rian', damage: 400, actions: 4, side: 'p2' },
+    },
+    roundGifters: [
+      { name: 'Sultan', coins: 150, gifts: 1 },
+      { name: 'Budi', coins: 50, gifts: 1 },
+    ],
+    overallGifters: [
+      { name: 'Sultan', coins: 500, gifts: 5 },
+    ],
+  });
+
+  assert.equal(recap.winnerSide, 'p1');
+  assert.equal(recap.winnerName, 'Kairo');
+  assert.equal(recap.winnerWins, 3);
+  // Budi is MVP because Budi dealt highest viewer damage for winning team P1
+  assert.equal(recap.mvpName, 'Budi');
+  assert.equal(recap.topDamagerName, 'Rian');
+  assert.equal(recap.topDamagerValue, 400);
+  // Top gifter was Sultan with 150 coins
+  assert.equal(recap.topGifterName, 'Sultan');
+  assert.equal(recap.topGifterCoins, 150);
+});
+
+test('pickAutoCrowdMessage selects contextual commands for boss raid, beam clash, desperate team, and general play', () => {
+  // Desperate P1
+  const desperateP1 = pickAutoCrowdMessage({
+    p1HpRatio: 0.3,
+    p2HpRatio: 0.8,
+    beamActive: false,
+    bossActive: false,
+    rng: () => 0.1,
+  });
+  assert.ok(desperateP1.user.length > 0);
+  assert.match(desperateP1.text, /bantu 1|heal 1/);
+
+  // Boss active
+  const boss = pickAutoCrowdMessage({
+    p1HpRatio: 0.9,
+    p2HpRatio: 0.9,
+    beamActive: false,
+    bossActive: true,
+    rng: () => 0.2,
+  });
+  assert.ok(boss.user.length > 0);
+  assert.match(boss.text, /gas|tembak|bantu|ult|heal|api/);
+
+  // Beam clash
+  const beam = pickAutoCrowdMessage({
+    p1HpRatio: 0.5,
+    p2HpRatio: 0.5,
+    beamActive: true,
+    bossActive: false,
+    rng: () => 0.4,
+  });
+  assert.ok(beam.user.length > 0);
+  assert.match(beam.text, /dorong 1|dorong 2|1|2/);
+});
+
+test('parseChatCommand recognizes assist variants and side targeting', () => {
+  assert.deepEqual(parseChatCommand('bantu 1'), { kind: 'assist', side: 'p1' });
+  assert.deepEqual(parseChatCommand('assist 2'), { kind: 'assist', side: 'p2' });
+  assert.deepEqual(parseChatCommand('bantuan p1'), { kind: 'assist', side: 'p1' });
+  assert.deepEqual(parseChatCommand('cover'), { kind: 'assist', side: 'auto' });
+  assert.deepEqual(parseChatCommand('support 2'), { kind: 'assist', side: 'p2' });
+});
+
+test('resolveGiftAction supports assist mapping and aliases', () => {
+  const result1 = resolveGiftAction(DEFAULT_GIFT_MAPPINGS, 'bantu');
+  assert.equal(result1?.action, 'assist');
+  const result2 = resolveGiftAction(DEFAULT_GIFT_MAPPINGS, 'assist');
+  assert.equal(result2?.action, 'assist');
+  const result3 = resolveGiftAction(DEFAULT_GIFT_MAPPINGS, 'bantuan');
+  assert.equal(result3?.action, 'assist');
+});
+
+test('computeOptimalDpr caps DPR safely for mobile GPUs and steps down under frame pressure', () => {
+  // Desktop caps at 2
+  assert.equal(computeOptimalDpr(3, false, true, 16), 2);
+  assert.equal(computeOptimalDpr(1.5, false, true, 16), 1.5);
+  // Mobile caps at 1.5 to cut fill-rate on 3x DPR phones
+  assert.equal(computeOptimalDpr(3, true, true, 16), 1.5);
+  assert.equal(computeOptimalDpr(2, true, true, 16), 1.5);
+  // Under heavy frame pressure with adaptiveQuality enabled, steps down further
+  assert.equal(computeOptimalDpr(3, true, true, 35), 1.15);
+  assert.equal(computeOptimalDpr(3, false, true, 35), 1.5);
+  // Never drops below 1
+  assert.equal(computeOptimalDpr(0.5, true, true, 40), 1);
+  assert.equal(computeOptimalDpr(NaN, true, true, 16), 1);
+});
+
+test('shouldResumeAudioContext handles suspended and iOS Safari interrupted states', () => {
+  assert.equal(shouldResumeAudioContext('suspended'), true);
+  assert.equal(shouldResumeAudioContext('interrupted'), true);
+  assert.equal(shouldResumeAudioContext('running'), false);
+  assert.equal(shouldResumeAudioContext('closed'), false);
+  assert.equal(shouldResumeAudioContext(null), false);
+});
+
+test('formatAnnouncerLine announces the winner cleanly on KO and never sounds like winner was KOed', () => {
+  assert.equal(formatAnnouncerLine('ko', 'Nia'), 'K.O.! Nia wins!');
+  assert.equal(formatAnnouncerLine('ko', ''), 'K.O.!');
+  assert.equal(formatAnnouncerLine('boss_defeated', 'Rizky'), 'Raid cleared! Victory to Rizky!');
+  assert.equal(formatAnnouncerLine('raid_failed'), 'Raid failed! Voidrax wins!');
+  assert.equal(formatAnnouncerLine('beam_clash'), 'Beam Clash! Push!');
+  assert.equal(formatAnnouncerLine('ultimate', 'Solar Beam'), 'Solar Beam!');
+  assert.equal(formatAnnouncerLine('super', 'Super Solar'), 'Super Solar Awakening!');
+});
+
+test('getAnnouncerPriority protects KO and Raid outcome speech from lower-tier move cues', () => {
+  assert.ok(getAnnouncerPriority('ko') > getAnnouncerPriority('boss_incoming'));
+  assert.ok(getAnnouncerPriority('boss_defeated') > getAnnouncerPriority('ultimate'));
+  assert.ok(getAnnouncerPriority('raid_failed') > getAnnouncerPriority('super'));
+  assert.ok(getAnnouncerPriority('boss_incoming') > getAnnouncerPriority('beam_clash'));
+});
+
+test('parseChatCommand supports chat-only like, event, and boss commands', () => {
+  assert.deepEqual(parseChatCommand('like'), { kind: 'like' });
+  assert.deepEqual(parseChatCommand('tap'), { kind: 'like' });
+  assert.deepEqual(parseChatCommand('meteor'), { kind: 'event' });
+  assert.deepEqual(parseChatCommand('badai'), { kind: 'event' });
+  assert.deepEqual(parseChatCommand('boss'), { kind: 'boss' });
+  assert.deepEqual(parseChatCommand('raid'), { kind: 'boss' });
+});
+
+test('parseChatCommand parses arena vote commands', () => {
+  assert.deepEqual(parseChatCommand('kuil'), { kind: 'arena_vote', theme: 'temple' });
+  assert.deepEqual(parseChatCommand('arena kota'), { kind: 'arena_vote', theme: 'cyber' });
+  assert.deepEqual(parseChatCommand('kawah'), { kind: 'arena_vote', theme: 'volcano' });
+  assert.deepEqual(parseChatCommand('ngarai'), { kind: 'arena_vote', theme: 'canyon' });
+});
+
+test('detectElementalReaction triggers combo labels for matching element pairs', () => {
+  assert.equal(detectElementalReaction('solar', 'azure')?.label, 'STEAM BURST!');
+  assert.equal(detectElementalReaction('emerald', 'solar')?.label, 'INFERNO!');
+  assert.equal(detectElementalReaction('azure', 'amber')?.label, 'SUPERCONDUCT!');
+  assert.equal(detectElementalReaction('crimson', 'azure')?.label, 'THERMAL SHOCK!');
+  assert.equal(detectElementalReaction('violet', 'amber')?.label, 'VOID STORM!');
+  assert.equal(detectElementalReaction('crimson', 'emerald')?.label, 'FIRE TORNADO!');
+  assert.equal(detectElementalReaction('solar', 'solar'), null);
+  assert.equal(detectElementalReaction(null, 'solar'), null);
+});
+
+test('recordTeamChatBurst triggers Team Rush on 5th chat within 6s and enforces cooldown', () => {
+  let state = createTeamChatBurstState();
+  for (let i = 0; i < 4; i++) {
+    const r = recordTeamChatBurst(state, 'p1', 10_000 + i * 500);
+    state = r.next;
+    assert.equal(r.triggered, false);
+  }
+  const hit = recordTeamChatBurst(state, 'p1', 12_000);
+  assert.equal(hit.triggered, true);
+  assert.equal(hit.count, 5);
+  state = hit.next;
+
+  // Immediate burst inside cooldown must not trigger
+  for (let i = 0; i < 5; i++) {
+    const r = recordTeamChatBurst(state, 'p1', 13_000 + i * 100);
+    state = r.next;
+    assert.equal(r.triggered, false);
+  }
+});
+
+test('pickWinningArenaVote picks highest vote or falls back cleanly', () => {
+  assert.equal(pickWinningArenaVote({}, 'canyon'), 'canyon');
+  assert.equal(pickWinningArenaVote({ temple: 3, cyber: 1 }, 'canyon'), 'temple');
+  assert.equal(pickWinningArenaVote({ volcano: 2, cyber: 5 }, 'canyon'), 'cyber');
+});
+
+test('computeViewerTitle awards role badges after 2+ actions', () => {
+  assert.equal(computeViewerTitle({ heal: 1 }), null);
+  assert.equal(computeViewerTitle({ heal: 2 })?.label, 'HEALER');
+  assert.equal(computeViewerTitle({ kiblast: 4, heal: 2 })?.label, 'SNIPER KI');
+  assert.equal(computeViewerTitle({ assist: 3 })?.label, 'RAJA ASSIST');
+  assert.equal(computeViewerTitle({ boss: 5 })?.label, 'PEMBURU BOSS');
+});
+
+test('isSpamBlocked and isChatMessageClean filter rapid spam, links, and profanity', () => {
+  assert.equal(isSpamBlocked(undefined, 5000, 1200), false);
+  assert.equal(isSpamBlocked(4200, 5000, 1200), true);
+  assert.equal(isSpamBlocked(3000, 5000, 1200), false);
+  assert.equal(isChatMessageClean('gas tim 1!'), true);
+  assert.equal(isChatMessageClean('cek https://spam.example'), false);
+  assert.equal(isChatMessageClean('promo slot gacor'), false);
+});
+
+test('buildRoundRecap includes chat-only topSupporterName and count', () => {
+  const recap = buildRoundRecap({
+    winnerName: 'Kairo',
+    winnerSide: 'p1',
+    winnerWins: 2,
+    fighterDamage: { p1: 900, p2: 400 },
+    p1Name: 'Kairo',
+    p2Name: 'Freya',
+    viewerDamage: {},
+    roundGifters: [],
+    overallGifters: [],
+    chatCounts: {
+      bima: { name: 'Bima', count: 3 },
+      sari: { name: 'Sari', count: 7 },
+    },
+  });
+  assert.equal(recap.topGifterCoins, 0);
+  assert.equal(recap.topSupporterName, 'Sari');
+  assert.equal(recap.topSupporterCount, 7);
+});
+
+test('parseChatCommand handles messy TikTok Live Studio chat variations for 1, 2, gas, heal, ult, and bantu', () => {
+  // Votes: emojis, repeated digits, fullwidth, punctuation, slang
+  assert.deepEqual(parseChatCommand('🔥 1'), { kind: 'vote', side: 'p1' });
+  assert.deepEqual(parseChatCommand('1111'), { kind: 'vote', side: 'p1' });
+  assert.deepEqual(parseChatCommand('１'), { kind: 'vote', side: 'p1' });
+  assert.deepEqual(parseChatCommand('2!'), { kind: 'vote', side: 'p2' });
+  assert.deepEqual(parseChatCommand('222'), { kind: 'vote', side: 'p2' });
+  assert.deepEqual(parseChatCommand('no.2'), { kind: 'vote', side: 'p2' });
+  assert.deepEqual(parseChatCommand('satuuu'), { kind: 'vote', side: 'p1' });
+  assert.deepEqual(parseChatCommand('duaaa dong'), { kind: 'vote', side: 'p2' });
+  assert.deepEqual(parseChatCommand('pilih p1'), { kind: 'vote', side: 'p1' });
+  assert.deepEqual(parseChatCommand('tim2'), { kind: 'vote', side: 'p2' });
+
+  // Action elongation, attached digits, emojis, mentions & hype prefixes
+  assert.deepEqual(parseChatCommand('gasssss!'), { kind: 'attack', side: 'auto' });
+  assert.deepEqual(parseChatCommand('gas1'), { kind: 'attack', side: 'p1' });
+  assert.deepEqual(parseChatCommand('ayo gas 2'), { kind: 'attack', side: 'p2' });
+  assert.deepEqual(parseChatCommand('1 gas'), { kind: 'attack', side: 'p1' });
+  assert.deepEqual(parseChatCommand('heaaalll 2'), { kind: 'heal', side: 'p2' });
+  assert.deepEqual(parseChatCommand('heal1'), { kind: 'heal', side: 'p1' });
+  assert.deepEqual(parseChatCommand('tolong heal 1'), { kind: 'heal', side: 'p1' });
+  assert.deepEqual(parseChatCommand('ultttt!!'), { kind: 'ultimate', side: 'auto' });
+  assert.deepEqual(parseChatCommand('2 ult'), { kind: 'ultimate', side: 'p2' });
+  assert.deepEqual(parseChatCommand('ult1'), { kind: 'ultimate', side: 'p1' });
+  assert.deepEqual(parseChatCommand('bantuuuu 1'), { kind: 'assist', side: 'p1' });
+  assert.deepEqual(parseChatCommand('@Kairo ayo bantu 2'), { kind: 'assist', side: 'p2' });
+  assert.deepEqual(parseChatCommand('tolong bantu 2'), { kind: 'assist', side: 'p2' });
+  assert.deepEqual(parseChatCommand('bntu1'), { kind: 'assist', side: 'p1' });
+  assert.deepEqual(parseChatCommand('asist 2'), { kind: 'assist', side: 'p2' });
+
+  // Invisible Unicode / fancy bold font normalization
+  assert.equal(normalizeChatCommandText('\u200B𝐠𝐚𝐬\uFEFF１'), 'gas 1');
+  assert.deepEqual(parseChatCommand('\u200B𝐠𝐚𝐬\uFEFF１'), { kind: 'attack', side: 'p1' });
+
+  // Avoid false positives on non-vote numbers
+  assert.deepEqual(parseChatCommand('100'), { kind: 'none' });
+  assert.deepEqual(parseChatCommand('1.5'), { kind: 'none' });
+  assert.deepEqual(parseChatCommand('1-2'), { kind: 'none' });
+  assert.deepEqual(parseChatCommand('1 menit'), { kind: 'none' });
+  assert.deepEqual(parseChatCommand('1 vs 2'), { kind: 'none' });
+});
+
+test('parseIncomingEvent keeps up to 80 chars for long chat commands and resolveChatSpamCooldownMs favors command switches', () => {
+  const longMsg = 'ayo bang tolong bantu tim 2 sekarang juga sebelum kalah dong!';
+  const evt = parseIncomingEvent({ type: 'chat', user: 'Dina', text: longMsg });
+  assert.ok(evt && evt.type === 'chat');
+  assert.equal(evt.text.length, longMsg.length);
+  assert.deepEqual(parseChatCommand(evt.text), { kind: 'assist', side: 'p2' });
+
+  assert.equal(resolveChatSpamCooldownMs(undefined, 'vote'), 0);
+  assert.equal(resolveChatSpamCooldownMs('vote', 'attack'), 550);
+  assert.equal(resolveChatSpamCooldownMs('attack', 'attack'), 1100);
+});
+
+test('createTournamentBracket and advanceTournamentWinner run a full 4-player bracket to champion', () => {
+  const b4 = createTournamentBracket(['Ali', 'Budi', 'ali', 'Citra', 'Dina'], 4);
+  assert.equal(b4.active, true);
+  assert.equal(b4.size, 4);
+  assert.equal(b4.maxRounds, 2);
+  assert.equal(b4.matches.length, 2);
+  assert.deepEqual(getCurrentTournamentMatch(b4), { p1: 'Ali', p2: 'Budi' });
+  assert.equal(formatTournamentRoundLabel(b4.round, b4.maxRounds), 'SEMIFINAL');
+
+  const afterM1 = advanceTournamentWinner(b4, 'Ali');
+  assert.equal(afterM1.champion, null);
+  assert.equal(afterM1.next.round, 1);
+  assert.equal(afterM1.next.matchIndex, 1);
+  assert.deepEqual(getCurrentTournamentMatch(afterM1.next), { p1: 'Citra', p2: 'Dina' });
+
+  const afterM2 = advanceTournamentWinner(afterM1.next, 'Dina');
+  assert.equal(afterM2.champion, null);
+  assert.equal(afterM2.next.round, 2);
+  assert.equal(afterM2.next.matchIndex, 0);
+  assert.equal(formatTournamentRoundLabel(afterM2.next.round, afterM2.next.maxRounds), 'FINAL');
+  assert.deepEqual(getCurrentTournamentMatch(afterM2.next), { p1: 'Ali', p2: 'Dina' });
+
+  const finalRes = advanceTournamentWinner(afterM2.next, 'Dina');
+  assert.equal(finalRes.champion, 'Dina');
+  assert.equal(finalRes.next.active, false);
+  assert.equal(finalRes.next.champion, 'Dina');
+
+  const b8 = createTournamentBracket(['P1', 'P2', 'P3'], 8);
+  assert.equal(b8.matches.length, 4);
+  assert.equal(b8.maxRounds, 3);
+  assert.equal(formatTournamentRoundLabel(1, 3), 'BABAK 8 BESAR');
+});
+
+test('registerReturningViewer detects returning viewers after gap and getTopSupporters sorts descending', () => {
+  const t0 = 1_000_000;
+  const r1 = registerReturningViewer({}, 'Bima', t0);
+  assert.equal(r1.isReturning, false);
+  assert.equal(r1.profile.visits, 1);
+  assert.equal(r1.profile.totalChats, 1);
+
+  // Within same session (2 min later) -> not counted as new visit
+  const r2 = registerReturningViewer(r1.next, 'Bima', t0 + 2 * 60 * 1000);
+  assert.equal(r2.isReturning, false);
+  assert.equal(r2.profile.visits, 1);
+  assert.equal(r2.profile.totalChats, 2);
+
+  // After 20 min away -> returning viewer
+  const r3 = registerReturningViewer(r2.next, 'Bima', t0 + 22 * 60 * 1000);
+  assert.equal(r3.isReturning, true);
+  assert.equal(r3.profile.visits, 2);
+  assert.equal(r3.profile.totalChats, 3);
+
+  const top = getTopSupporters(
+    {
+      bima: { name: 'Bima', count: 4 },
+      siti: { name: 'Siti', count: 9 },
+      andi: { name: 'Andi', count: 7 },
+      dewi: { name: 'Dewi', count: 2 },
+    },
+    3,
+  );
+  assert.deepEqual(top, [
+    { name: 'Siti', count: 9 },
+    { name: 'Andi', count: 7 },
+    { name: 'Bima', count: 4 },
+  ]);
+});
+
+test('parseIncomingEvent supports TikFinity and StreamToEarn nested event/data payloads', () => {
+  assert.deepEqual(
+    parseIncomingEvent({ event: 'chat', data: { comment: 'gas 1!', nickname: 'Raka' } }),
+    { type: 'chat', user: 'Raka', text: 'gas 1!' },
+  );
+  assert.deepEqual(
+    parseIncomingEvent({ event: 'comment', data: { content: 'kuil', uniqueId: 'nadia_id' } }),
+    { type: 'chat', user: 'nadia_id', text: 'kuil' },
+  );
+  assert.deepEqual(
+    parseIncomingEvent({ event: 'member', data: { user: { nickname: 'Tono' } } }),
+    { type: 'join', user: 'Tono' },
+  );
+  assert.deepEqual(
+    parseIncomingEvent({ event: 'like', data: { likeCount: 15, nickname: 'Sari' } }),
+    { type: 'like', user: 'Sari', count: 15 },
+  );
+  assert.deepEqual(
+    parseIncomingEvent({ event: 'gift', data: { giftName: 'Rose', diamondCount: 1, repeatCount: 5, nickname: 'Budi' } }),
+    { type: 'gift', user: 'Budi', gift: 'rose', coins: 5, target: undefined },
+  );
+});
+
+
+
 
 
