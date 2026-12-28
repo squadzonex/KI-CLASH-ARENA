@@ -345,13 +345,86 @@ function drawSpeedLines(
   ctx.restore();
 }
 
-function drawOrganicKiAura(
+function drawTierBattleAura(
   ctx: CanvasRenderingContext2D,
   f: Fighter,
   time: number,
   bgMode: ArenaWorld['backgroundMode'],
 ): void {
+  const tier = f.auraTier;
+  if (!tier || tier === 'none' || f.state === 'ko' || bgMode === 'transparent') return;
+
+  ctx.save();
+  ctx.globalCompositeOperation = bgMode === 'normal' ? 'lighter' : 'source-over';
+  const pulse = 0.5 + 0.5 * Math.sin(time * 5.2 + f.auraPhase);
+  const ringColor =
+    tier === 'mythic' ? '#facc15' : tier === 'flame' ? '#fb923c' : f.style.spark;
+
+  // Ground energy ring
+  ctx.save();
+  ctx.globalAlpha = tier === 'mythic' ? 0.62 : tier === 'flame' ? 0.48 : 0.36;
+  ctx.strokeStyle = ringColor;
+  ctx.lineWidth = tier === 'mythic' ? 2.4 : 1.7;
+  const rx = (tier === 'mythic' ? 38 : tier === 'flame' ? 33 : 28) + pulse * 4;
+  const ry = (tier === 'mythic' ? 12 : 9.5) + pulse * 1.5;
+  ctx.beginPath();
+  ctx.ellipse(f.x, f.y - 2, rx, ry, 0, 0, Math.PI * 2);
+  ctx.stroke();
+  ctx.restore();
+
+  if (tier === 'flame' || tier === 'mythic') {
+    // Rising halo aura around torso
+    const halo = ctx.createRadialGradient(f.x, f.y - 62, 6, f.x, f.y - 62, tier === 'mythic' ? 76 : 64);
+    halo.addColorStop(0, tier === 'mythic' ? 'rgba(250, 204, 21, 0.24)' : f.style.auraMid + '0.2)');
+    halo.addColorStop(0.55, f.style.auraOuter + '0.1)');
+    halo.addColorStop(1, f.style.auraOuter + '0)');
+    ctx.fillStyle = halo;
+    ctx.beginPath();
+    ctx.ellipse(f.x, f.y - 62, tier === 'mythic' ? 54 : 44, tier === 'mythic' ? 84 : 72, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Orbiting energy motes
+    const moteCount = tier === 'mythic' ? 4 : 3;
+    for (let i = 0; i < moteCount; i++) {
+      const ang = time * (tier === 'mythic' ? 3.2 : 2.3) + (i * Math.PI * 2) / moteCount;
+      const mx = f.x + Math.cos(ang) * (tier === 'mythic' ? 34 : 27);
+      const my = f.y - 54 + Math.sin(ang * 1.4) * 26 - ((time * 28 + i * 18) % 24) * 0.4;
+      ctx.globalAlpha = 0.78;
+      ctx.fillStyle = i % 2 === 0 ? ringColor : f.style.spark;
+      ctx.beginPath();
+      ctx.arc(mx, my, tier === 'mythic' ? 3.1 : 2.3, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+
+  if (tier === 'mythic') {
+    // Rotating golden mythic rune ring at feet
+    ctx.save();
+    ctx.translate(f.x, f.y - 2);
+    ctx.scale(1, 0.34);
+    ctx.rotate(time * 1.7);
+    ctx.globalAlpha = 0.65;
+    ctx.strokeStyle = f.style.spark;
+    ctx.lineWidth = 2.4;
+    ctx.setLineDash([10, 8]);
+    ctx.beginPath();
+    ctx.arc(0, 0, 44, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.restore();
+  }
+
+  ctx.restore();
+}
+
+function drawOrganicKiAura(
+  ctx: CanvasRenderingContext2D,
+  f: Fighter,
+  time: number,
+  bgMode: ArenaWorld['backgroundMode'] = 'normal',
+): void {
   if (f.state === 'ko') return;
+  drawTierBattleAura(ctx, f, time, bgMode);
   const enraged = isFighterEnraged(f);
 
   // Calm state: NO blazing Ki aura! Only a faint tense warning glow once Rage >= 65%
@@ -823,6 +896,46 @@ function drawSingleNameplate(
   const trailPct = Math.max(hpPct, Math.min(1, f.displayHp / f.maxHp));
 
   ctx.save();
+  // Compact Level & Win Streak pill floating cleanly above nameplate
+  const lv = f.level || 1;
+  const streak = f.winStreak || 0;
+  const tierBorder =
+    f.auraTier === 'mythic'
+      ? '#facc15'
+      : f.auraTier === 'flame'
+        ? '#fb923c'
+        : f.auraTier === 'spark'
+          ? '#38bdf8'
+          : 'rgba(148, 163, 184, 0.45)';
+  const lvLabel = `LV.${lv}`;
+  ctx.font = "900 6.5px 'Segoe UI', sans-serif";
+  const lvW = Math.max(24, Math.ceil(ctx.measureText(lvLabel).width) + 7);
+  ctx.fillStyle = 'rgba(10, 16, 28, 0.92)';
+  ctx.strokeStyle = tierBorder;
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  ctx.roundRect(x, y - 12.5, lvW, 10.5, 3.5);
+  ctx.fill();
+  ctx.stroke();
+  ctx.fillStyle = f.auraTier === 'mythic' ? '#fde047' : '#e2e8f0';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText(lvLabel, x + lvW * 0.5, y - 7);
+
+  if (streak >= 2) {
+    const streakLabel = `W${streak}`;
+    const stW = Math.max(20, Math.ceil(ctx.measureText(streakLabel).width) + 7);
+    const stX = x + lvW + 3;
+    ctx.fillStyle = 'rgba(180, 83, 9, 0.95)';
+    ctx.strokeStyle = '#fde047';
+    ctx.beginPath();
+    ctx.roundRect(stX, y - 12.5, stW, 10.5, 3.5);
+    ctx.fill();
+    ctx.stroke();
+    ctx.fillStyle = '#fef08a';
+    ctx.fillText(streakLabel, stX + stW * 0.5, y - 7);
+  }
+
   ctx.fillStyle = 'rgba(10, 16, 26, 0.88)';
   ctx.strokeStyle = f.powerTimer > 0 ? f.style.spark : 'rgba(255, 255, 255, 0.28)';
   ctx.lineWidth = f.powerTimer > 0 ? 1.8 : 1;
@@ -1043,7 +1156,7 @@ function drawUltimateSequence(ctx: CanvasRenderingContext2D, world: ArenaWorld):
   const by = world.floorY - BEAM_HEIGHT_OFFSET;
 
   if (ult.phase === 'charge') {
-    const p = 1 - Math.max(0, ult.timer / 0.65);
+    const p = 1 - Math.max(0, ult.timer / Math.max(0.1, ult.maxTimer || 0.78));
     const ox = caster.x + caster.facing * (ult.styleKey === 'violet' ? 0 : 48);
     const oy = ult.styleKey === 'violet' ? caster.y - 184 : by;
     const r = (ult.styleKey === 'violet' ? 20 : 14) + p * (ult.styleKey === 'violet' ? 40 : 28);

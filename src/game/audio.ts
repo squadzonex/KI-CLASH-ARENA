@@ -1,7 +1,9 @@
 import {
   AnnouncerCue,
+  computeSpeechDelayMs,
   formatAnnouncerLine,
   getAnnouncerPriority,
+  resolveAnnouncerDuckDurationMs,
   shouldResumeAudioContext,
   shouldThrottleSfx,
 } from './rules';
@@ -39,23 +41,53 @@ const BOSS_LEAD_PATTERNS: Record<BgmIntensity, number[]> = {
 class AnimeAudioFX {
   private ctx: AudioContext | null = null;
   private noiseBuffer: AudioBuffer | null = null;
+  private sfxCompressor: DynamicsCompressorNode | null = null;
+  private sfxMaster: GainNode | null = null;
   private bgmGain: GainNode | null = null;
+  private bgmDuckTimer: number | null = null;
+  private bgmDuckMultiplier = 1;
   private bgmTimer: number | null = null;
   private bgmStep = 0;
   private bgmIntensity: BgmIntensity = 0;
   private bgmMode: BgmMode = 'duel';
   private lastSfxAt: Record<string, number> = {};
   private activeVoices = 0;
-  private readonly maxTransientVoices = 18;
+  private readonly maxTransientVoices = 24;
   private announceLockUntil = 0;
   private announceLockPriority = 0;
+  private announceSeqId = 0;
+  private speechTimer: number | null = null;
+  private cachedVoices: SpeechSynthesisVoice[] = [];
+  private voicesBound = false;
   private lastMoveAnnounceAt: Record<string, number> = {};
   public bgmEnabled = true;
   public announcerEnabled = true;
   public muted = false;
 
+  private bindVoices(): void {
+    if (this.voicesBound || typeof window === 'undefined' || !('speechSynthesis' in window)) return;
+    this.voicesBound = true;
+    const refresh = () => {
+      try {
+        const list = window.speechSynthesis.getVoices();
+        if (list && list.length > 0) {
+          this.cachedVoices = list;
+        }
+      } catch {
+        // Safe no-op
+      }
+    };
+    refresh();
+    try {
+      window.speechSynthesis.addEventListener?.('voiceschanged', refresh);
+    } catch {
+      // Safe fallback
+    }
+  }
+
   public unlock(): void {
     try {
+      this.bindVoices();
       if (!this.ctx && typeof window !== 'undefined') {
         const AC =
           window.AudioContext ||
@@ -63,9 +95,21 @@ class AnimeAudioFX {
         if (AC) {
           this.ctx = new AC();
           this.noiseBuffer = this.createNoiseBuffer(this.ctx);
+          this.sfxCompressor = this.ctx.createDynamicsCompressor();
+          this.sfxCompressor.threshold.value = -14;
+          this.sfxCompressor.knee.value = 18;
+          this.sfxCompressor.ratio.value = 6;
+          this.sfxCompressor.attack.value = 0.003;
+          this.sfxCompressor.release.value = 0.16;
+          this.sfxCompressor.connect(this.ctx.destination);
+
+          this.sfxMaster = this.ctx.createGain();
+          this.sfxMaster.gain.value = 1.05;
+          this.sfxMaster.connect(this.sfxCompressor);
+
           this.bgmGain = this.ctx.createGain();
           this.bgmGain.gain.value = this.muted || !this.bgmEnabled ? 0 : 0.24;
-          this.bgmGain.connect(this.ctx.destination);
+          this.bgmGain.connect(this.sfxCompressor);
         }
       }
       if (this.ctx && shouldResumeAudioContext(this.ctx.state)) {
@@ -80,6 +124,11 @@ class AnimeAudioFX {
   public suspendForBackground(): void {
     this.announceLockUntil = 0;
     this.announceLockPriority = 0;
+    this.announceSeqId += 1;
+    if (this.speechTimer !== null) {
+      window.clearTimeout(this.speechTimer);
+      this.speechTimer = null;
+    }
     if (this.bgmTimer !== null) {
       window.clearInterval(this.bgmTimer);
       this.bgmTimer = null;
@@ -102,6 +151,11 @@ class AnimeAudioFX {
     if (nextMuted) {
       this.announceLockUntil = 0;
       this.announceLockPriority = 0;
+      this.announceSeqId += 1;
+      if (this.speechTimer !== null) {
+        window.clearTimeout(this.speechTimer);
+        this.speechTimer = null;
+      }
     }
     if (nextMuted && typeof window !== 'undefined' && 'speechSynthesis' in window) {
       try {
@@ -123,6 +177,11 @@ class AnimeAudioFX {
     if (!enabled) {
       this.announceLockUntil = 0;
       this.announceLockPriority = 0;
+      this.announceSeqId += 1;
+      if (this.speechTimer !== null) {
+        window.clearTimeout(this.speechTimer);
+        this.speechTimer = null;
+      }
     }
     if (!enabled && typeof window !== 'undefined' && 'speechSynthesis' in window) {
       try {
@@ -157,12 +216,26 @@ class AnimeAudioFX {
     }
   }
 
-  private updateBgmGain(): void {
+  private duckBgm(durationMs = 1500, level = 0.28): void {
+    if (typeof window === 'undefined' || !this.ctx || !this.bgmGain) return;
+    this.bgmDuckMultiplier = Math.max(0.12, Math.min(1, level));
+    this.updateBgmGain(0.045);
+    if (this.bgmDuckTimer !== null) {
+      window.clearTimeout(this.bgmDuckTimer);
+    }
+    this.bgmDuckTimer = window.setTimeout(() => {
+      this.bgmDuckTimer = null;
+      this.bgmDuckMultiplier = 1;
+      this.updateBgmGain(0.24);
+    }, Math.max(250, durationMs));
+  }
+
+  private updateBgmGain(timeConstant = 0.06): void {
     if (!this.ctx || !this.bgmGain) return;
     const base = this.bgmMode === 'boss' ? 0.3 : this.bgmIntensity === 2 ? 0.27 : 0.22;
-    const target = this.muted || !this.bgmEnabled ? 0 : base;
+    const target = this.muted || !this.bgmEnabled ? 0 : base * this.bgmDuckMultiplier;
     try {
-      this.bgmGain.gain.setTargetAtTime(target, this.ctx.currentTime, 0.06);
+      this.bgmGain.gain.setTargetAtTime(target, this.ctx.currentTime, timeConstant);
     } catch {
       this.bgmGain.gain.value = target;
     }
@@ -453,7 +526,7 @@ class AnimeAudioFX {
       gain.gain.linearRampToValueAtTime(vol, now + Math.min(0.012, dur * 0.2));
       gain.gain.exponentialRampToValueAtTime(0.0001, now + dur);
       osc.connect(gain);
-      gain.connect(this.ctx.destination);
+      gain.connect(this.sfxMaster || this.ctx.destination);
       this.activeVoices += 1;
       osc.onended = () => {
         this.activeVoices = Math.max(0, this.activeVoices - 1);
@@ -483,7 +556,7 @@ class AnimeAudioFX {
       gain.gain.exponentialRampToValueAtTime(0.0001, now + dur);
       src.connect(filter);
       filter.connect(gain);
-      gain.connect(this.ctx.destination);
+      gain.connect(this.sfxMaster || this.ctx.destination);
       this.activeVoices += 1;
       src.onended = () => {
         this.activeVoices = Math.max(0, this.activeVoices - 1);
@@ -580,34 +653,102 @@ class AnimeAudioFX {
   }
 
   public chargeBeam(): void {
-    this.tone(260, 'sine', 0.55, 0.06, 920);
-    this.tone(130, 'sawtooth', 0.55, 0.05, 380);
+    this.duckBgm(950, 0.45);
+    this.tone(175, 'sine', 0.22, 0.14, 42);
+    this.tone(240, 'sine', 0.6, 0.085, 980);
+    this.tone(120, 'sawtooth', 0.6, 0.075, 420);
+    this.noise(0.55, 0.09, 320, 2600);
   }
 
   public beamRoar(): void {
-    this.tone(145, 'sawtooth', 0.65, 0.11, 56);
-    this.tone(540, 'triangle', 0.48, 0.052, 190);
-    this.noise(0.45, 0.11, 1200, 220);
+    this.duckBgm(1200, 0.28);
+    this.tone(108, 'sine', 0.72, 0.24, 28);
+    this.tone(165, 'sawtooth', 0.7, 0.14, 52);
+    this.tone(540, 'triangle', 0.52, 0.068, 170);
+    this.noise(0.62, 0.16, 2200, 220);
   }
 
   public impactBoom(): void {
-    this.tone(96, 'sawtooth', 0.38, 0.14, 24);
-    this.tone(62, 'sine', 0.48, 0.17, 20);
-    this.noise(0.36, 0.14, 920, 110);
+    this.tone(102, 'sawtooth', 0.42, 0.18, 22);
+    this.tone(68, 'sine', 0.58, 0.25, 18);
+    this.noise(0.42, 0.18, 1180, 95);
   }
 
   public finisherSlash(): void {
-    this.noise(0.14, 0.16, 3600, 420);
-    this.tone(980, 'sawtooth', 0.16, 0.09, 140);
-    this.tone(1760, 'sine', 0.11, 0.055, 620, 0.02);
+    this.noise(0.16, 0.18, 3800, 380);
+    this.tone(1040, 'sawtooth', 0.18, 0.11, 130);
+    this.tone(1820, 'sine', 0.13, 0.07, 580, 0.02);
   }
 
   public koSlowMoBoom(): void {
     // Dramatic bass-drop + vacuum hush + resonant anime ring for slow-motion KO finisher
-    this.tone(116, 'sine', 0.85, 0.2, 20);
-    this.tone(165, 'sawtooth', 0.48, 0.12, 26);
-    this.tone(660, 'triangle', 0.32, 0.045, 220, 0.05);
-    this.noise(0.56, 0.15, 1600, 85);
+    this.duckBgm(1800, 0.2);
+    this.tone(118, 'sine', 0.92, 0.27, 18);
+    this.tone(172, 'sawtooth', 0.52, 0.16, 24);
+    this.tone(680, 'triangle', 0.36, 0.06, 210, 0.06);
+    this.noise(0.62, 0.18, 1800, 80);
+  }
+
+  public ultimateCharge(styleKey: FighterStyleKey): void {
+    this.duckBgm(1750, 0.28);
+    // Vacuum implosion + rising dual power sweep
+    this.tone(195, 'sine', 0.2, 0.18, 38);
+    this.tone(130, 'sawtooth', 0.72, 0.095, 760, 0.04);
+    this.tone(195, 'triangle', 0.72, 0.085, 1140, 0.05);
+    this.noise(0.68, 0.11, 280, 3400, 0.04);
+
+    if (styleKey === 'amber') {
+      this.noise(0.14, 0.11, 4600, 1400, 0.14);
+      this.tone(1480, 'square', 0.12, 0.05, 620, 0.28);
+    } else if (styleKey === 'azure') {
+      this.tone(880, 'sine', 0.35, 0.07, 1760, 0.18);
+      this.tone(1318.5, 'triangle', 0.32, 0.055, 2093, 0.32);
+    } else if (styleKey === 'violet') {
+      this.tone(72, 'sine', 0.74, 0.2, 34, 0.04);
+      this.tone(311.13, 'sawtooth', 0.55, 0.065, 155.56, 0.16);
+    } else if (styleKey === 'emerald') {
+      this.noise(0.55, 0.09, 900, 2900, 0.1);
+      this.tone(523.25, 'triangle', 0.45, 0.06, 1046.5, 0.2);
+    } else {
+      // solar / crimson plasma gather
+      this.tone(98, 'sawtooth', 0.6, 0.11, 392, 0.12);
+    }
+  }
+
+  public ultimateFire(styleKey: FighterStyleKey): void {
+    this.duckBgm(1350, 0.22);
+    // Thunderous beam release + fifth harmonic roar
+    this.tone(118, 'sine', 0.85, 0.28, 24);
+    this.tone(240, 'sawtooth', 0.8, 0.16, 58);
+    this.tone(360, 'sawtooth', 0.68, 0.1, 86, 0.015);
+    this.noise(0.76, 0.2, 2800, 240);
+
+    if (styleKey === 'amber') {
+      this.noise(0.22, 0.16, 4800, 900, 0.02);
+      this.tone(1320, 'square', 0.26, 0.075, 220, 0.02);
+    } else if (styleKey === 'violet') {
+      this.tone(64, 'sine', 0.9, 0.26, 20, 0.02);
+      this.tone(440, 'triangle', 0.58, 0.08, 110, 0.04);
+    } else if (styleKey === 'azure') {
+      this.tone(1046.5, 'triangle', 0.42, 0.08, 392, 0.02);
+    }
+  }
+
+  public ultimateImpact(styleKey: FighterStyleKey): void {
+    this.duckBgm(1200, 0.2);
+    // Deep seismic detonation + crisp shockwave crack
+    this.tone(76, 'sine', 0.78, 0.3, 16);
+    this.tone(168, 'sawtooth', 0.48, 0.19, 26);
+    this.noise(0.54, 0.22, 3400, 140);
+    this.tone(480, 'triangle', 0.28, 0.075, 110, 0.03);
+
+    if (styleKey === 'amber') {
+      this.noise(0.18, 0.15, 4400, 820, 0.05);
+    } else if (styleKey === 'azure') {
+      this.tone(1567.98, 'sine', 0.34, 0.06, 880, 0.06);
+    } else if (styleKey === 'violet') {
+      this.tone(54, 'sine', 0.75, 0.24, 18, 0.05);
+    }
   }
 
   public winFanfare(): void {
@@ -747,7 +888,7 @@ class AnimeAudioFX {
     const now = Date.now();
     const priority = getAnnouncerPriority(cue);
     if (priority === 1) {
-      const moveCooldownMs = cue === 'ultimate' || cue === 'super' ? 3200 : 2000;
+      const moveCooldownMs = cue === 'ultimate' || cue === 'super' ? 2800 : 1800;
       const lastMoveAt = this.lastMoveAnnounceAt[cue] || 0;
       if (now - lastMoveAt < moveCooldownMs) {
         return;
@@ -758,9 +899,12 @@ class AnimeAudioFX {
       return;
     }
     this.announceLockPriority = priority;
-    this.announceLockUntil = now + (priority >= 3 ? 2600 : priority === 2 ? 1900 : 1200);
+    this.announceLockUntil = now + (priority >= 3 ? 2300 : priority === 2 ? 1800 : 1150);
 
-    // Trigger accompanying dramatic WebAudio chime/stinger
+    const duckMs = resolveAnnouncerDuckDurationMs(cue);
+    this.duckBgm(duckMs, priority >= 3 ? 0.2 : 0.28);
+
+    // Trigger accompanying dramatic WebAudio chime/stinger (Ultimate & Beam Clash use phase-synced SFX in engine)
     if (cue === 'boss_incoming') {
       this.bossSiren();
       this.bossRoar();
@@ -771,46 +915,74 @@ class AnimeAudioFX {
       this.raidFailHorn();
     } else if (cue === 'ko') {
       this.announcerGong();
-    } else if (cue === 'beam_clash') {
-      this.tone(880, 'triangle', 0.22, 0.08, 440);
-    } else if (cue === 'ultimate') {
-      this.tone(659, 'sawtooth', 0.25, 0.07, 330);
     }
 
-    // Client-side Web Speech Synthesis (SpeechSynthesisUtterance)
+    // Client-side Web Speech Synthesis (race-free cancel + speak scheduling for Windows 11 / Chromium)
     if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
       try {
-        window.speechSynthesis.cancel(); // clear previous queue to prevent stale desync
-        const text = formatAnnouncerLine(cue, label);
-        const utter = new SpeechSynthesisUtterance(text);
-        utter.pitch = 1.12;
-        utter.rate = 1.08;
-        utter.volume = 0.95;
-
-        // Prefer clear natural English voice so names & "wins!" are crisp
-        const voices = window.speechSynthesis.getVoices();
-        const preferred =
-          voices.find(
-            (v) =>
-              v.lang.toLowerCase().startsWith('en') &&
-              /natural|samantha|google|aria|guy/i.test(v.name),
-          ) ||
-          voices.find((v) => v.lang.toLowerCase().startsWith('en-us')) ||
-          voices.find((v) => v.lang.toLowerCase().startsWith('en')) ||
-          voices[0];
-        if (preferred) {
-          utter.voice = preferred;
-          utter.lang = preferred.lang;
-        } else {
-          utter.lang = 'en-US';
+        this.bindVoices();
+        const synth = window.speechSynthesis;
+        const wasSpeaking = Boolean(synth.speaking || synth.pending);
+        const seqId = ++this.announceSeqId;
+        if (this.speechTimer !== null) {
+          window.clearTimeout(this.speechTimer);
+          this.speechTimer = null;
         }
+        if (wasSpeaking) {
+          synth.cancel();
+        }
+        const delayMs = computeSpeechDelayMs(wasSpeaking);
+        const speakNow = () => {
+          if (this.muted || !this.announcerEnabled || this.announceSeqId !== seqId) return;
+          try {
+            if (synth.paused) {
+              synth.resume();
+            }
+            const text = formatAnnouncerLine(cue, label);
+            const utter = new SpeechSynthesisUtterance(text);
+            utter.pitch = cue === 'ko' ? 1.08 : 1.12;
+            utter.rate = cue === 'ko' ? 1.04 : 1.12;
+            utter.volume = 1.0;
 
-        utter.onend = () => {
-          if (Date.now() >= this.announceLockUntil - 100) {
-            this.announceLockPriority = 0;
+            const voices = this.cachedVoices.length > 0 ? this.cachedVoices : synth.getVoices();
+            const preferred =
+              voices.find(
+                (v) =>
+                  v.lang.toLowerCase().startsWith('en') &&
+                  /natural|aria|guy|jenny|samantha|google/i.test(v.name),
+              ) ||
+              voices.find((v) => v.lang.toLowerCase().startsWith('en-us')) ||
+              voices.find((v) => v.lang.toLowerCase().startsWith('en')) ||
+              voices[0];
+            if (preferred) {
+              utter.voice = preferred;
+              utter.lang = preferred.lang;
+            } else {
+              utter.lang = 'en-US';
+            }
+
+            const clearLock = () => {
+              if (this.announceSeqId === seqId) {
+                this.announceLockPriority = 0;
+                this.announceLockUntil = 0;
+              }
+            };
+            utter.onend = clearLock;
+            utter.onerror = clearLock;
+            synth.speak(utter);
+          } catch {
+            // Safe fallback if speech synthesis is restricted
           }
         };
-        window.speechSynthesis.speak(utter);
+
+        if (delayMs > 0) {
+          this.speechTimer = window.setTimeout(() => {
+            this.speechTimer = null;
+            speakNow();
+          }, delayMs);
+        } else {
+          speakNow();
+        }
       } catch {
         // Safe fallback if speech synthesis is restricted
       }

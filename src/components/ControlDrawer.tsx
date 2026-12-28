@@ -42,6 +42,7 @@ import {
   GiftActionKey,
   GiftMappingRule,
   HudSnapshot,
+  MatchMode,
   StudioSettings,
   TournamentSize,
 } from '../game/types';
@@ -100,6 +101,8 @@ interface ControlDrawerProps {
   onAttackBossRaid?: (attacker: string, damage: number) => void;
   onStartTournament?: (size: TournamentSize) => void;
   onStopTournament?: () => void;
+  onSetMatchMode?: (mode: MatchMode) => void;
+  onTriggerTagSwap?: (side: FighterSide) => void;
   onToggleLiveMode: () => void;
   onReset: () => void;
 }
@@ -148,6 +151,8 @@ export function ControlDrawer({
   onAttackBossRaid,
   onStartTournament,
   onStopTournament,
+  onSetMatchMode,
+  onTriggerTagSwap,
   onToggleLiveMode,
   onReset,
 }: ControlDrawerProps) {
@@ -156,7 +161,9 @@ export function ControlDrawer({
   const [chatUser, setChatUser] = useState('Rizky');
   const [chatText, setChatText] = useState('');
   const [simSide, setSimSide] = useState<'auto' | FighterSide>('auto');
-  const [tourneySize, setTourneySize] = useState<TournamentSize>(4);
+  const [tourneySize, setTourneySize] = useState<TournamentSize>(
+    settings.autoPilotTournamentSize || 4,
+  );
   const [copiedLiveUrl, setCopiedLiveUrl] = useState(false);
 
   const [newGiftName, setNewGiftName] = useState('');
@@ -341,6 +348,67 @@ export function ControlDrawer({
             </form>
           </section>
 
+          {/* Mode Pertarungan: 1v1 Duel / Survival / 2v2 Tag */}
+          <section className="flex flex-col gap-1.5 rounded-xl border border-cyan-400/35 bg-slate-900/90 p-2">
+            <div className="flex items-center justify-between">
+              <span className="font-anime text-[10.5px] font-black tracking-wide text-cyan-200">
+                MODE PERTARUNGAN
+              </span>
+              {hud.matchMode === 'survival' && hud.survival?.active && (
+                <span className="tabular-nums rounded bg-emerald-500/20 px-1.5 py-0.5 text-[8.5px] font-black text-emerald-300">
+                  Wave {hud.survival.wave} · Best {hud.survival.bestWave}
+                </span>
+              )}
+              {hud.matchMode === 'tag2v2' && (
+                <span className="rounded bg-cyan-500/20 px-1.5 py-0.5 text-[8.5px] font-black text-cyan-300">
+                  2v2 AKTIF
+                </span>
+              )}
+            </div>
+            <div className="grid grid-cols-3 gap-1">
+              {(
+                [
+                  { id: '1v1', label: '1v1 Duel' },
+                  { id: 'survival', label: 'Survival' },
+                  { id: 'tag2v2', label: '2v2 Tag' },
+                ] as Array<{ id: MatchMode; label: string }>
+              ).map((m) => (
+                <button
+                  key={m.id}
+                  type="button"
+                  onClick={() => onSetMatchMode?.(m.id)}
+                  className={`cursor-pointer rounded-lg border px-1.5 py-1.5 text-[9.5px] font-black whitespace-nowrap transition ${
+                    hud.matchMode === m.id
+                      ? 'border-cyan-300 bg-cyan-400 text-slate-950'
+                      : 'border-slate-700 bg-slate-800 text-slate-200 hover:border-slate-500'
+                  }`}
+                >
+                  {m.label}
+                </button>
+              ))}
+            </div>
+            {hud.matchMode === 'tag2v2' && hud.tagTeam?.active && (
+              <div className="grid grid-cols-2 gap-1.5 pt-0.5">
+                <button
+                  type="button"
+                  disabled={hud.tagTeam.p1Partner.ko}
+                  onClick={() => onTriggerTagSwap?.('p1')}
+                  className="cursor-pointer truncate rounded-lg border border-amber-400/50 bg-amber-950/60 px-2 py-1 text-[9.5px] font-black text-amber-200 transition hover:bg-amber-900/70 disabled:cursor-not-allowed disabled:opacity-45"
+                >
+                  Tukar P1 ({hud.tagTeam.p1Partner.name})
+                </button>
+                <button
+                  type="button"
+                  disabled={hud.tagTeam.p2Partner.ko}
+                  onClick={() => onTriggerTagSwap?.('p2')}
+                  className="cursor-pointer truncate rounded-lg border border-sky-400/50 bg-sky-950/60 px-2 py-1 text-[9.5px] font-black text-sky-200 transition hover:bg-sky-900/70 disabled:cursor-not-allowed disabled:opacity-45"
+                >
+                  Tukar P2 ({hud.tagTeam.p2Partner.name})
+                </button>
+              </div>
+            )}
+          </section>
+
           {/* Mini Tournament Chat Bracket (4 / 8 players) */}
           <section className="rounded-xl border border-amber-400/40 bg-gradient-to-br from-amber-950/45 via-slate-900 to-slate-900 p-2">
             <div className="flex items-center justify-between pb-1.5">
@@ -377,34 +445,62 @@ export function ControlDrawer({
                 </button>
               </div>
             ) : (
-              <div className="flex items-center gap-1.5">
-                <div className="flex shrink-0 rounded-lg border border-slate-700 bg-slate-950/70 p-0.5">
-                  {([4, 8] as TournamentSize[]).map((sz) => (
-                    <button
-                      key={sz}
-                      type="button"
-                      onClick={() => setTourneySize(sz)}
-                      className={`shrink-0 cursor-pointer rounded-md px-2 py-1 text-[9.5px] font-black whitespace-nowrap transition ${
-                        tourneySize === sz
-                          ? 'bg-amber-400 text-slate-950'
-                          : 'text-slate-300 hover:text-white'
-                      }`}
-                    >
-                      {sz} Pemain
-                    </button>
-                  ))}
+              <div className="flex flex-col gap-1.5">
+                <div className="flex items-center gap-1.5">
+                  <div className="flex shrink-0 rounded-lg border border-slate-700 bg-slate-950/70 p-0.5">
+                    {([4, 8] as TournamentSize[]).map((sz) => (
+                      <button
+                        key={sz}
+                        type="button"
+                        onClick={() => {
+                          setTourneySize(sz);
+                          onUpdateSettings({ autoPilotTournamentSize: sz });
+                        }}
+                        className={`shrink-0 cursor-pointer rounded-md px-2 py-1 text-[9.5px] font-black whitespace-nowrap transition ${
+                          tourneySize === sz
+                            ? 'bg-amber-400 text-slate-950'
+                            : 'text-slate-300 hover:text-white'
+                        }`}
+                      >
+                        {sz} Pemain
+                      </button>
+                    ))}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onStartTournament?.(tourneySize);
+                      onClose();
+                    }}
+                    className="flex min-w-0 flex-1 cursor-pointer items-center justify-center gap-1 rounded-lg bg-amber-400 px-2 py-1.5 text-[10px] font-black whitespace-nowrap text-slate-950 transition hover:bg-amber-300 active:scale-95"
+                  >
+                    <Trophy className="h-3 w-3 shrink-0" />
+                    MULAI TURNAMEN
+                  </button>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => {
-                    onStartTournament?.(tourneySize);
-                    onClose();
-                  }}
-                  className="flex min-w-0 flex-1 cursor-pointer items-center justify-center gap-1 rounded-lg bg-amber-400 px-2 py-1.5 text-[10px] font-black whitespace-nowrap text-slate-950 transition hover:bg-amber-300 active:scale-95"
-                >
-                  <Trophy className="h-3 w-3 shrink-0" />
-                  MULAI TURNAMEN
-                </button>
+                <div className="flex items-center justify-between gap-2 pt-0.5">
+                  <span className="text-[9.5px] font-bold text-slate-300">
+                    Auto-Pilot Saat Antre Penuh
+                  </span>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={settings.autoPilotTournament}
+                    onClick={() =>
+                      onUpdateSettings({
+                        autoPilotTournament: !settings.autoPilotTournament,
+                        autoPilotTournamentSize: tourneySize,
+                      })
+                    }
+                    className={`cursor-pointer rounded-md border px-2 py-0.5 text-[9px] font-black transition ${
+                      settings.autoPilotTournament
+                        ? 'border-emerald-300 bg-emerald-400 text-emerald-950'
+                        : 'border-slate-600 bg-slate-800 text-slate-300'
+                    }`}
+                  >
+                    {settings.autoPilotTournament ? 'AKTIF' : 'MATI'}
+                  </button>
+                </div>
               </div>
             )}
           </section>
@@ -972,6 +1068,8 @@ export function ControlDrawer({
               <div><span className="font-black text-purple-300">kuil/kota/kawah</span> · arena</div>
               <div><span className="font-black text-rose-400">boss</span> · panggil raid</div>
               <div><span className="font-black text-amber-400">meteor / like</span> · event</div>
+              <div><span className="font-black text-emerald-300">survival</span> · mode wave</div>
+              <div><span className="font-black text-cyan-300">tag / tukar</span> · partner 2v2</div>
             </div>
             <p className="text-[8px] leading-tight text-slate-400">
               5x chat tim sama (6 dtk) = <strong className="text-amber-300">TEAM RUSH</strong>. Anti-spam pintar &amp; filter kata otomatis aktif.

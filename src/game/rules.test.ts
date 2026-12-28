@@ -36,7 +36,11 @@ import {
   computeHudSignature,
   computeOptimalDpr,
   computeRoundsUntilBoss,
+  computeSpeechDelayMs,
+  computeSurvivalChallengerHp,
+  computeSurvivalRecovery,
   computeTimeScale,
+  computeViewerLevel,
   computeViewerTitle,
   createTeamChatBurstState,
   createTournamentBracket,
@@ -51,6 +55,7 @@ import {
   getTopLeaderboard,
   getTopRaidersList,
   getTopSupporters,
+  getUltimatePhaseTimings,
   getViewerRank,
   initBossRaidState,
   isChatMessageClean,
@@ -80,9 +85,12 @@ import {
   recordGifterContribution,
   recordLeaderboardWin,
   recordRoundDamage,
+  recordViewerProgress,
   normalizeChatCommandText,
+  resolveAuraTier,
   resolveBeamWinner,
   resolveChatSpamCooldownMs,
+  resolveAnnouncerDuckDurationMs,
   resolveChatRaidDamage,
   resolveGiftAction,
   resolveGiftRaidDamage,
@@ -93,6 +101,7 @@ import {
   sanitizeViewerName,
   shouldResumeAudioContext,
   shouldThrottleSfx,
+  shouldTriggerAutoPilotTournament,
 } from './rules';
 
 test('sanitizeViewerName trims whitespace, strips newlines, and caps length', () => {
@@ -629,6 +638,11 @@ test('performance helpers: adaptive quality default, particle budgets, SFX throt
     commanderWelcome: null,
     returningBanner: null,
     tournament: null,
+    matchMode: '1v1' as const,
+    survival: null,
+    tagTeam: null,
+    duelIntro: null,
+    autoPilotActive: true,
     transformCutin: null,
     votes: { p1: 1, p2: 2 },
     likeGoal: { current: 20, target: 100, combosTriggered: 0 },
@@ -643,6 +657,10 @@ test('performance helpers: adaptive quality default, particle budgets, SFX throt
     p2Name: 'Freya',
     p1Style: 'solar' as const,
     p2Style: 'emerald' as const,
+    p1Level: 1,
+    p2Level: 1,
+    p1Streak: 0,
+    p2Streak: 0,
     p1Hp: 900,
     p2Hp: 850,
     p1MaxHp: 1000,
@@ -1135,6 +1153,106 @@ test('parseIncomingEvent supports TikFinity and StreamToEarn nested event/data p
     { type: 'gift', user: 'Budi', gift: 'rose', coins: 5, target: undefined },
   );
 });
+
+test('getUltimatePhaseTimings, resolveAnnouncerDuckDurationMs, and computeSpeechDelayMs keep ultimate SFX and announcer speech synced', () => {
+  const solarTiming = getUltimatePhaseTimings('solar');
+  const violetTiming = getUltimatePhaseTimings('violet');
+  assert.equal(solarTiming.chargeSec, 0.78);
+  assert.equal(solarTiming.fireSec, 1.05);
+  assert.equal(solarTiming.impactProgress, 0.48);
+  assert.equal(violetTiming.chargeSec, 0.84);
+  assert.equal(violetTiming.fireSec, 1.08);
+  assert.equal(violetTiming.impactProgress, 0.5);
+
+  assert.ok(resolveAnnouncerDuckDurationMs('boss_defeated') >= resolveAnnouncerDuckDurationMs('ko'));
+  assert.ok(resolveAnnouncerDuckDurationMs('ko') > resolveAnnouncerDuckDurationMs('ultimate'));
+  assert.ok(resolveAnnouncerDuckDurationMs('ultimate') > resolveAnnouncerDuckDurationMs('super'));
+
+  assert.equal(computeSpeechDelayMs(true), 55);
+  assert.equal(computeSpeechDelayMs(false), 0);
+});
+
+test('viewer progression, level thresholds, aura tiers, and win streaks persist accurately', () => {
+  assert.equal(computeViewerLevel(0).level, 1);
+  assert.equal(computeViewerLevel(40).level, 2);
+  assert.equal(computeViewerLevel(105).level, 3);
+
+  assert.equal(resolveAuraTier(1, 0), 'none');
+  assert.equal(resolveAuraTier(2, 0), 'spark');
+  assert.equal(resolveAuraTier(1, 1), 'spark');
+  assert.equal(resolveAuraTier(5, 0), 'flame');
+  assert.equal(resolveAuraTier(2, 3), 'flame');
+  assert.equal(resolveAuraTier(8, 0), 'mythic');
+  assert.equal(resolveAuraTier(2, 5), 'mythic');
+
+  let reg = recordViewerProgress({}, 'Bima', 'win').next;
+  assert.equal(reg.bima.winStreak, 1);
+  assert.equal(reg.bima.totalWins, 1);
+  assert.equal(reg.bima.level, 2);
+
+  reg = recordViewerProgress(reg, 'Bima', 'win').next;
+  reg = recordViewerProgress(reg, 'Bima', 'win').next;
+  assert.equal(reg.bima.winStreak, 3);
+  assert.equal(reg.bima.bestStreak, 3);
+  assert.equal(resolveAuraTier(reg.bima.level, reg.bima.winStreak), 'flame');
+
+  reg = recordViewerProgress(reg, 'Bima', 'loss').next;
+  assert.equal(reg.bima.winStreak, 0);
+  assert.equal(reg.bima.bestStreak, 3);
+});
+
+test('Survival scaling, Auto-Pilot tournament trigger, and Survival/Tag chat commands work cleanly', () => {
+  assert.equal(computeSurvivalRecovery(500, 1000), 720);
+  assert.equal(computeSurvivalRecovery(900, 1000), 1000);
+  assert.equal(computeSurvivalChallengerHp(1000, 1), 1000);
+  assert.equal(computeSurvivalChallengerHp(1000, 4), 1180);
+  assert.equal(computeSurvivalChallengerHp(1000, 20), 1450);
+
+  assert.deepEqual(parseChatCommand('survival'), { kind: 'mode_survival' });
+  assert.deepEqual(parseChatCommand('bertahan'), { kind: 'mode_survival' });
+  assert.deepEqual(parseChatCommand('tag 1'), { kind: 'tag_swap', side: 'p1' });
+  assert.deepEqual(parseChatCommand('tukar 2'), { kind: 'tag_swap', side: 'p2' });
+  assert.deepEqual(parseChatCommand('2v2'), { kind: 'tag_swap', side: 'auto' });
+
+  assert.equal(
+    shouldTriggerAutoPilotTournament({
+      autoPilot: true,
+      targetSize: 4,
+      queueLength: 2,
+      realJoinedCount: 2,
+      tournamentActive: false,
+      bossActive: false,
+      matchMode: '1v1',
+    }),
+    true,
+  );
+  assert.equal(
+    shouldTriggerAutoPilotTournament({
+      autoPilot: true,
+      targetSize: 4,
+      queueLength: 5,
+      realJoinedCount: 1,
+      tournamentActive: false,
+      bossActive: false,
+      matchMode: '1v1',
+    }),
+    false,
+  );
+  assert.equal(
+    shouldTriggerAutoPilotTournament({
+      autoPilot: true,
+      targetSize: 4,
+      queueLength: 4,
+      realJoinedCount: 3,
+      tournamentActive: false,
+      bossActive: false,
+      matchMode: 'survival',
+    }),
+    false,
+  );
+});
+
+
 
 
 

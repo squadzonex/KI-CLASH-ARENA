@@ -114,6 +114,63 @@ export interface RoundModifierMeta {
   hpStartRatio: number;
 }
 
+export type MatchMode = '1v1' | 'survival' | 'tag2v2';
+
+export type AuraTier = 'none' | 'spark' | 'flame' | 'mythic';
+
+export interface ViewerProgressProfile {
+  name: string;
+  xp: number;
+  level: number;
+  winStreak: number;
+  bestStreak: number;
+  totalWins: number;
+  totalMatches: number;
+}
+
+export interface SurvivalState {
+  active: boolean;
+  championName: string;
+  wave: number;
+  bestWave: number;
+  defeatedCount: number;
+}
+
+export interface TagTeamSlot {
+  name: string;
+  styleKey: FighterStyleKey;
+  hueShift: number;
+  hp: number;
+  maxHp: number;
+  ko: boolean;
+  level: number;
+  winStreak: number;
+}
+
+export interface TagTeamState {
+  active: boolean;
+  p1Partner: TagTeamSlot;
+  p2Partner: TagTeamSlot;
+  p1Swaps: number;
+  p2Swaps: number;
+}
+
+export interface DuelIntroState {
+  active: boolean;
+  p1Name: string;
+  p2Name: string;
+  p1Style: FighterStyleKey;
+  p2Style: FighterStyleKey;
+  p1Level: number;
+  p2Level: number;
+  p1Streak: number;
+  p2Streak: number;
+  modeLabel: string;
+  subLabel: string;
+  timer: number;
+  maxTimer: number;
+}
+
 export interface StudioSettings {
   backgroundMode: BackgroundMode;
   arenaMode: ArenaSelectionMode;
@@ -128,6 +185,8 @@ export interface StudioSettings {
   fighterMaxHp: number;
   adaptiveQuality: boolean;
   autoCrowdEnabled: boolean;
+  autoPilotTournament: boolean;
+  autoPilotTournamentSize: TournamentSize;
   defaultP1Name: string;
   defaultP2Name: string;
   giftMappings: GiftMappingRule[];
@@ -310,6 +369,9 @@ export interface Fighter {
   burnAttackerSide: FighterSide | null;
   chillTimer: number;
   shockTimer: number;
+  level?: number;
+  winStreak?: number;
+  auraTier?: AuraTier;
   state: FighterState;
   stateTimer: number;
   aiCd: number;
@@ -499,6 +561,8 @@ export interface LeaderboardEntry {
   wins: number;
   rankLabel?: string;
   rankColor?: string;
+  level?: number;
+  winStreak?: number;
 }
 
 export interface ChatLogItem {
@@ -509,6 +573,7 @@ export interface ChatLogItem {
   color: string;
   team?: FighterSide;
   streak?: number;
+  level?: number;
   rankLabel?: string;
   roleBadge?: string;
   roleColor?: string;
@@ -732,6 +797,10 @@ export interface RoundRecapInfo {
   winnerName: string;
   winnerSide: FighterSide;
   winnerWins: number;
+  winnerLevel?: number;
+  winnerStreak?: number;
+  winnerStyle?: FighterStyleKey;
+  modeBadge?: string;
   mvpName: string;
   mvpDetail: string;
   topDamagerName: string;
@@ -753,6 +822,11 @@ export interface HudSnapshot {
   commanderWelcome: CommanderWelcome | null;
   returningBanner: ReturningBannerState | null;
   tournament: TournamentState | null;
+  matchMode: MatchMode;
+  survival: SurvivalState | null;
+  tagTeam: TagTeamState | null;
+  duelIntro: DuelIntroState | null;
+  autoPilotActive: boolean;
   transformCutin: TransformCutinState | null;
   votes: TeamVotes;
   likeGoal: LikeGoalState;
@@ -768,6 +842,10 @@ export interface HudSnapshot {
   p2Name: string;
   p1Style: FighterStyleKey;
   p2Style: FighterStyleKey;
+  p1Level: number;
+  p2Level: number;
+  p1Streak: number;
+  p2Streak: number;
   p1Hp: number;
   p2Hp: number;
   p1MaxHp: number;
@@ -859,4 +937,5 @@ export interface ArenaWorld {
   flurryClash: FlurryClashState | null;
   bossRaid: BossRaidState | null;
   koBanner: KOBannerState | null;
+  duelIntro: DuelIntroState | null;
 }

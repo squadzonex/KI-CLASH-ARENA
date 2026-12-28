@@ -3,6 +3,7 @@ import {
   ArenaEventType,
   ArenaSelectionMode,
   ArenaThemeKey,
+  AuraTier,
   BackgroundMode,
   BossRaiderEntry,
   BossRaidAttackType,
@@ -35,6 +36,7 @@ import {
   TournamentSize,
   TournamentState,
   UltimateMoveMeta,
+  ViewerProgressProfile,
   ViewerRankMeta,
 } from './types';
 
@@ -764,6 +766,8 @@ export const DEFAULT_STUDIO_SETTINGS: StudioSettings = {
   fighterMaxHp: 1000,
   adaptiveQuality: true,
   autoCrowdEnabled: true,
+  autoPilotTournament: true,
+  autoPilotTournamentSize: 4,
   defaultP1Name: 'Kairo',
   defaultP2Name: 'Freya',
   giftMappings: DEFAULT_GIFT_MAPPINGS,
@@ -1293,6 +1297,8 @@ export type ChatCommandAction =
   | { kind: 'push'; side: FighterSide | 'auto' }
   | { kind: 'element'; style: FighterStyleKey; side: FighterSide | 'auto' }
   | { kind: 'arena_vote'; theme: ArenaThemeKey }
+  | { kind: 'tag_swap'; side: FighterSide | 'auto' }
+  | { kind: 'mode_survival' }
   | { kind: 'flurry' }
   | { kind: 'like' }
   | { kind: 'event' }
@@ -1437,7 +1443,13 @@ function parseActionOnly(
   if (/^(?:ki|kiblast|tembak|blast|laser|bola)\b/.test(text)) {
     return { kind: 'kiblast', side: resolvedSide };
   }
-  if (/^(?:bantu|bantuin|bantuan|assist|asist|asis|cover|kover|support|suport|supp|backup|tag)\b/.test(text)) {
+  if (/^(?:tag|tukar|switch|2v2)\b/.test(text)) {
+    return { kind: 'tag_swap', side: resolvedSide };
+  }
+  if (/^(?:survival|bertahan)\b/.test(text)) {
+    return { kind: 'mode_survival' };
+  }
+  if (/^(?:bantu|bantuin|bantuan|assist|asist|asis|cover|kover|support|suport|supp|backup)\b/.test(text)) {
     return { kind: 'assist', side: resolvedSide };
   }
   if (/^(?:heal|heel|hel|hl|sembuh|senzu|obat|darah|hp|nyawa|isi|medkit|ramuan|pot|potion|recover|revive|bangkit|tolong)\b/.test(text)) {
@@ -1942,12 +1954,25 @@ export function computeHudSignature(hud: HudSnapshot): string {
   const returningSig = hud.returningBanner
     ? `${hud.returningBanner.id}:${hud.returningBanner.name}:${hud.returningBanner.visits}`
     : '0';
+  const survivalSig = hud.survival
+    ? `${hud.survival.active ? 1 : 0}:${hud.survival.wave}:${hud.survival.bestWave}:${hud.survival.championName}`
+    : '0';
+  const tagSig = hud.tagTeam
+    ? `${hud.tagTeam.active ? 1 : 0}:${hud.tagTeam.p1Partner.name}:${hud.tagTeam.p1Partner.hp}:${hud.tagTeam.p1Partner.ko ? 1 : 0}:${hud.tagTeam.p2Partner.name}:${hud.tagTeam.p2Partner.hp}:${hud.tagTeam.p2Partner.ko ? 1 : 0}`
+    : '0';
+  const introSig = hud.duelIntro
+    ? `${hud.duelIntro.active ? 1 : 0}:${hud.duelIntro.p1Name}:${hud.duelIntro.p2Name}:${hud.duelIntro.modeLabel}`
+    : '0';
 
   return [
     hud.p1Name,
     hud.p2Name,
     hud.p1Style,
     hud.p2Style,
+    hud.p1Level,
+    hud.p2Level,
+    hud.p1Streak,
+    hud.p2Streak,
     hud.p1Hp,
     hud.p2Hp,
     hud.p1MaxHp,
@@ -1960,6 +1985,11 @@ export function computeHudSignature(hud: HudSnapshot): string {
     hud.p2Combo,
     hud.p1Wins,
     hud.p2Wins,
+    hud.matchMode,
+    hud.autoPilotActive ? 1 : 0,
+    survivalSig,
+    tagSig,
+    introSig,
     hud.arenaTheme,
     arenaVoteSig,
     hud.floorDamage,
@@ -2240,6 +2270,39 @@ export function getAnnouncerPriority(cue: AnnouncerCue): number {
     case 'super':
       return 1;
   }
+}
+
+export function getUltimatePhaseTimings(styleKey: FighterStyleKey): {
+  chargeSec: number;
+  fireSec: number;
+  impactProgress: number;
+} {
+  if (styleKey === 'violet') {
+    return { chargeSec: 0.84, fireSec: 1.08, impactProgress: 0.5 };
+  }
+  return { chargeSec: 0.78, fireSec: 1.05, impactProgress: 0.48 };
+}
+
+export function resolveAnnouncerDuckDurationMs(cue: AnnouncerCue): number {
+  switch (cue) {
+    case 'boss_defeated':
+      return 2100;
+    case 'ko':
+    case 'raid_failed':
+      return 1900;
+    case 'boss_incoming':
+      return 1700;
+    case 'ultimate':
+      return 1650;
+    case 'beam_clash':
+      return 1500;
+    case 'super':
+      return 1400;
+  }
+}
+
+export function computeSpeechDelayMs(wasSpeaking: boolean): number {
+  return wasSpeaking ? 55 : 0;
 }
 
 export interface ElementalReaction {
@@ -2557,6 +2620,124 @@ export function formatTournamentRoundLabel(round: number, maxRounds: number): st
   if (remainingRounds === 1) return 'SEMIFINAL';
   return 'BABAK 8 BESAR';
 }
+
+export function computeViewerLevel(totalXp: number): {
+  level: number;
+  currentXp: number;
+  nextLevelXp: number;
+} {
+  let xp = Number.isFinite(totalXp) ? Math.max(0, Math.floor(totalXp)) : 0;
+  let level = 1;
+  while (level < 99) {
+    const req = 40 + (level - 1) * 25;
+    if (xp < req) {
+      return { level, currentXp: xp, nextLevelXp: req };
+    }
+    xp -= req;
+    level += 1;
+  }
+  return { level: 99, currentXp: xp, nextLevelXp: 40 + 98 * 25 };
+}
+
+export function resolveAuraTier(level: number, winStreak: number): AuraTier {
+  const safeLv = Number.isFinite(level) ? Math.max(1, Math.floor(level)) : 1;
+  const safeStreak = Number.isFinite(winStreak) ? Math.max(0, Math.floor(winStreak)) : 0;
+  if (safeStreak >= 5 || safeLv >= 8) return 'mythic';
+  if (safeStreak >= 3 || safeLv >= 5) return 'flame';
+  if (safeStreak >= 1 || safeLv >= 2) return 'spark';
+  return 'none';
+}
+
+export function getViewerProgressOrDefault(
+  registry: Record<string, ViewerProgressProfile>,
+  rawName: string,
+): ViewerProgressProfile {
+  const cleanName = sanitizeViewerName(rawName, 12) || 'Penonton';
+  const key = cleanName.toLowerCase();
+  const existing = registry[key];
+  if (existing) return existing;
+  return {
+    name: cleanName,
+    xp: 0,
+    level: 1,
+    winStreak: 0,
+    bestStreak: 0,
+    totalWins: 0,
+    totalMatches: 0,
+  };
+}
+
+export function recordViewerProgress(
+  registry: Record<string, ViewerProgressProfile>,
+  rawName: string,
+  event: 'chat' | 'assist' | 'win' | 'loss',
+): {
+  next: Record<string, ViewerProgressProfile>;
+  profile: ViewerProgressProfile;
+  leveledUp: boolean;
+} {
+  const cleanName = sanitizeViewerName(rawName, 12) || 'Penonton';
+  const key = cleanName.toLowerCase();
+  const prev = getViewerProgressOrDefault(registry, cleanName);
+
+  const xpDelta =
+    event === 'win' ? 55 : event === 'assist' ? 15 : event === 'loss' ? 12 : 8;
+  const nextXp = prev.xp + xpDelta;
+  const nextLevel = computeViewerLevel(nextXp).level;
+  const nextStreak =
+    event === 'win' ? prev.winStreak + 1 : event === 'loss' ? 0 : prev.winStreak;
+  const nextBest = Math.max(prev.bestStreak, nextStreak);
+  const nextWins = prev.totalWins + (event === 'win' ? 1 : 0);
+  const nextMatches =
+    prev.totalMatches + (event === 'win' || event === 'loss' ? 1 : 0);
+
+  const profile: ViewerProgressProfile = {
+    name: cleanName,
+    xp: nextXp,
+    level: nextLevel,
+    winStreak: nextStreak,
+    bestStreak: nextBest,
+    totalWins: nextWins,
+    totalMatches: nextMatches,
+  };
+
+  return {
+    next: { ...registry, [key]: profile },
+    profile,
+    leveledUp: nextLevel > prev.level,
+  };
+}
+
+export function computeSurvivalRecovery(currentHp: number, maxHp: number): number {
+  const safeMax = Math.max(100, Math.round(Number.isFinite(maxHp) ? maxHp : 1000));
+  const safeCur = Math.max(1, Math.round(Number.isFinite(currentHp) ? currentHp : safeMax * 0.5));
+  const heal = Math.round(safeMax * 0.22);
+  return Math.min(safeMax, safeCur + heal);
+}
+
+export function computeSurvivalChallengerHp(baseMaxHp: number, wave: number): number {
+  const safeBase = sanitizeFighterMaxHp(baseMaxHp);
+  const safeWave = Math.max(1, Math.floor(Number.isFinite(wave) ? wave : 1));
+  const scale = 1 + Math.min(0.45, Math.max(0, safeWave - 1) * 0.06);
+  return Math.round(safeBase * scale);
+}
+
+export function shouldTriggerAutoPilotTournament(input: {
+  autoPilot: boolean;
+  targetSize: TournamentSize;
+  queueLength: number;
+  realJoinedCount: number;
+  tournamentActive: boolean;
+  bossActive: boolean;
+  matchMode: '1v1' | 'survival' | 'tag2v2';
+}): boolean {
+  if (!input.autoPilot) return false;
+  if (input.tournamentActive || input.bossActive) return false;
+  if (input.matchMode !== '1v1') return false;
+  const neededInQueue = Math.max(2, input.targetSize - 2);
+  return input.realJoinedCount >= 2 && input.queueLength >= neededInQueue;
+}
+
 
 
 

@@ -4,7 +4,13 @@ import {
   sanitizeFighterMaxHp,
   sanitizeGiftGoalTarget,
 } from './rules';
-import { GifterEntry, LeaderboardEntry, ReturningViewerProfile, StudioSettings } from './types';
+import {
+  GifterEntry,
+  LeaderboardEntry,
+  ReturningViewerProfile,
+  StudioSettings,
+  ViewerProgressProfile,
+} from './types';
 
 const KEYS = {
   leaderboard: 'ki_clash_leaderboard_v2',
@@ -12,6 +18,8 @@ const KEYS = {
   settings: 'ki_clash_settings_v2',
   viewerPoints: 'ki_clash_viewer_points_v1',
   returningViewers: 'ki_clash_returning_viewers_v1',
+  viewerProgress: 'ki_clash_viewer_progress_v1',
+  survivalBest: 'ki_clash_survival_best_v1',
 };
 
 const DEFAULT_LEADERBOARD: LeaderboardEntry[] = [
@@ -129,6 +137,11 @@ export function loadStudioSettings(): StudioSettings {
         typeof parsed.autoCrowdEnabled === 'boolean'
           ? parsed.autoCrowdEnabled
           : DEFAULT_STUDIO_SETTINGS.autoCrowdEnabled,
+      autoPilotTournament:
+        typeof parsed.autoPilotTournament === 'boolean'
+          ? parsed.autoPilotTournament
+          : DEFAULT_STUDIO_SETTINGS.autoPilotTournament,
+      autoPilotTournamentSize: parsed.autoPilotTournamentSize === 8 ? 8 : 4,
       defaultP1Name:
         typeof parsed.defaultP1Name === 'string' && parsed.defaultP1Name.trim()
           ? parsed.defaultP1Name.trim().slice(0, 12)
@@ -224,6 +237,63 @@ export function saveReturningViewers(map: Record<string, ReturningViewerProfile>
   }
 }
 
+export function loadViewerProgress(): Record<string, ViewerProgressProfile> {
+  try {
+    const raw = window.localStorage.getItem(KEYS.viewerProgress);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object') return {};
+    const out: Record<string, ViewerProgressProfile> = {};
+    for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+      if (!v || typeof v !== 'object') continue;
+      const rec = v as Partial<ViewerProgressProfile>;
+      if (typeof rec.name !== 'string' || !rec.name.trim()) continue;
+      const key = k.toLowerCase().slice(0, 12);
+      out[key] = {
+        name: rec.name.trim().slice(0, 12),
+        xp: Math.max(0, Math.round(Number(rec.xp) || 0)),
+        level: Math.max(1, Math.round(Number(rec.level) || 1)),
+        winStreak: Math.max(0, Math.round(Number(rec.winStreak) || 0)),
+        bestStreak: Math.max(0, Math.round(Number(rec.bestStreak) || 0)),
+        totalWins: Math.max(0, Math.round(Number(rec.totalWins) || 0)),
+        totalMatches: Math.max(0, Math.round(Number(rec.totalMatches) || 0)),
+      };
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+export function saveViewerProgress(map: Record<string, ViewerProgressProfile>): void {
+  try {
+    const entries = Object.entries(map)
+      .sort((a, b) => b[1].xp - a[1].xp)
+      .slice(0, 150);
+    window.localStorage.setItem(KEYS.viewerProgress, JSON.stringify(Object.fromEntries(entries)));
+  } catch {
+    // Ignore storage restrictions
+  }
+}
+
+export function loadSurvivalBestWave(): number {
+  try {
+    const raw = window.localStorage.getItem(KEYS.survivalBest);
+    const n = Math.round(Number(raw) || 0);
+    return Number.isFinite(n) && n > 0 ? n : 1;
+  } catch {
+    return 1;
+  }
+}
+
+export function saveSurvivalBestWave(wave: number): void {
+  try {
+    window.localStorage.setItem(KEYS.survivalBest, String(Math.max(1, Math.round(wave))));
+  } catch {
+    // Ignore storage restrictions
+  }
+}
+
 export function clearAllStudioStorage(): void {
   try {
     window.localStorage.removeItem(KEYS.leaderboard);
@@ -231,6 +301,8 @@ export function clearAllStudioStorage(): void {
     window.localStorage.removeItem(KEYS.settings);
     window.localStorage.removeItem(KEYS.viewerPoints);
     window.localStorage.removeItem(KEYS.returningViewers);
+    window.localStorage.removeItem(KEYS.viewerProgress);
+    window.localStorage.removeItem(KEYS.survivalBest);
   } catch {
     // Ignore storage restrictions
   }

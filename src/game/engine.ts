@@ -34,7 +34,10 @@ import {
   computeHudSignature,
   computeOptimalDpr,
   computeRoundsUntilBoss,
+  computeSurvivalChallengerHp,
+  computeSurvivalRecovery,
   computeTimeScale,
+  computeViewerLevel,
   computeViewerTitle,
   createTeamChatBurstState,
   createTournamentBracket,
@@ -46,6 +49,8 @@ import {
   getTopGifters,
   getTopLeaderboard,
   getTopSupporters,
+  getUltimatePhaseTimings,
+  getViewerProgressOrDefault,
   getViewerRank,
   initBossRaidState,
   isChatMessageClean,
@@ -69,7 +74,9 @@ import {
   recordLeaderboardWin,
   recordRoundDamage,
   recordTeamChatBurst,
+  recordViewerProgress,
   registerReturningViewer,
+  resolveAuraTier,
   resolveBeamWinner,
   resolveChatRaidDamage,
   resolveChatSpamCooldownMs,
@@ -79,6 +86,7 @@ import {
   sanitizeFighterMaxHp,
   sanitizeGiftGoalTarget,
   sanitizeViewerName,
+  shouldTriggerAutoPilotTournament,
   type TeamChatBurstState,
   type ViewerActionCounts,
 } from './rules';
@@ -89,12 +97,16 @@ import {
   loadLeaderboard,
   loadReturningViewers,
   loadStudioSettings,
+  loadSurvivalBestWave,
   loadViewerPoints,
+  loadViewerProgress,
   saveGifters,
   saveLeaderboard,
   saveReturningViewers,
   saveStudioSettings,
+  saveSurvivalBestWave,
   saveViewerPoints,
+  saveViewerProgress,
 } from './storage';
 import {
   ArenaEventType,
@@ -106,6 +118,7 @@ import {
   ChatHypeState,
   ChatLogItem,
   CommanderWelcome,
+  DuelIntroState,
   Fighter,
   FighterSide,
   FighterStyleKey,
@@ -117,6 +130,7 @@ import {
   JointPose,
   LeaderboardEntry,
   LikeGoalState,
+  MatchMode,
   NotifItem,
   OrbPickup,
   ReturningBannerState,
@@ -125,10 +139,14 @@ import {
   RoundRecapInfo,
   SpotlightState,
   StudioSettings,
+  SurvivalState,
+  TagTeamSlot,
+  TagTeamState,
   TeamVotes,
   TournamentMatch,
   TournamentSize,
   TournamentState,
+  ViewerProgressProfile,
 } from './types';
 
 function makeDefaultPose(): JointPose {
@@ -242,6 +260,13 @@ export class KiClashEngine {
   private gifters: GifterEntry[];
   private viewerPoints: Record<string, number> = {};
   private returningViewers: Record<string, ReturningViewerProfile> = {};
+  private viewerProgress: Record<string, ViewerProgressProfile> = {};
+  private lastProgressSaveAt = 0;
+  private matchMode: MatchMode = '1v1';
+  private survival: SurvivalState | null = null;
+  private survivalBestWave = 1;
+  private tagTeam: TagTeamState | null = null;
+  private realJoinedCount = 0;
   private seenThisSession: Set<string> = new Set();
   private sessionChatCounts: Record<string, { name: string; count: number }> = {};
   private tournament: TournamentState | null = null;
@@ -297,6 +322,8 @@ export class KiClashEngine {
     this.gifters = loadGifters();
     this.viewerPoints = loadViewerPoints();
     this.returningViewers = loadReturningViewers();
+    this.viewerProgress = loadViewerProgress();
+    this.survivalBestWave = loadSurvivalBestWave();
     this.likeGoal = { current: 0, target: this.settings.likeGoalTarget, combosTriggered: 0 };
     this.giftGoal = {
       current: 0,
@@ -361,12 +388,15 @@ export class KiClashEngine {
       flurryClash: null,
       bossRaid: null,
       koBanner: null,
+      duelIntro: null,
     };
 
+    this.syncFighterProgress(this.world.p1);
+    this.syncFighterProgress(this.world.p2);
     this.resize(360, 640);
     this.onSettingsUpdate(this.cloneSettings());
     this.pushNotif(`${this.world.p1.name} vs ${this.world.p2.name}!`, '#334155');
-    this.emitHud();
+    this.triggerDuelIntro('1v1 DUEL', `${this.world.p1.name} VS ${this.world.p2.name}`);
   }
 
   private cloneSettings(): StudioSettings {
@@ -603,6 +633,12 @@ export class KiClashEngine {
     this.gifters = [];
     this.viewerPoints = {};
     this.returningViewers = {};
+    this.viewerProgress = {};
+    this.survivalBestWave = 1;
+    this.matchMode = '1v1';
+    this.survival = null;
+    this.tagTeam = null;
+    this.realJoinedCount = 0;
     this.seenThisSession.clear();
     this.sessionChatCounts = {};
     this.returningBanner = null;
@@ -615,8 +651,66 @@ export class KiClashEngine {
     this.world.koSlowMoTimer = 0;
     this.world.mangaSlashFlash = 0;
     this.world.craters = [];
+    this.world.duelIntro = null;
+    this.syncFighterProgress(this.world.p1);
+    this.syncFighterProgress(this.world.p2);
     this.onSettingsUpdate(this.cloneSettings());
     this.pushNotif('Data & setting direset', '#475569');
+    this.emitHud();
+  }
+
+  private syncFighterProgress(f: Fighter): void {
+    const prof = getViewerProgressOrDefault(this.viewerProgress, f.name);
+    f.level = prof.level;
+    f.winStreak = prof.winStreak;
+    f.auraTier = resolveAuraTier(prof.level, prof.winStreak);
+  }
+
+  private awardViewerProgressEvent(
+    rawName: string,
+    event: 'chat' | 'assist' | 'win' | 'loss',
+    saveImmediate = false,
+  ): void {
+    const res = recordViewerProgress(this.viewerProgress, rawName, event);
+    this.viewerProgress = res.next;
+    const now = Date.now();
+    if (saveImmediate || now - this.lastProgressSaveAt > 2500) {
+      saveViewerProgress(this.viewerProgress);
+      this.lastProgressSaveAt = now;
+    }
+    if (res.leveledUp && res.profile.level >= 2) {
+      const tier = resolveAuraTier(res.profile.level, res.profile.winStreak);
+      const auraTag = tier !== 'none' ? ` · Aura ${tier.toUpperCase()}` : '';
+      this.pushNotif(`${res.profile.name} naik ke LV.${res.profile.level}!${auraTag}`, '#6366f1');
+    }
+    const targetKey = res.profile.name.toLowerCase();
+    for (const f of [this.world.p1, this.world.p2]) {
+      if (f.name.toLowerCase() === targetKey) {
+        this.syncFighterProgress(f);
+      }
+    }
+  }
+
+  private triggerDuelIntro(modeLabel: string, subLabel: string): void {
+    const { p1, p2 } = this.world;
+    this.syncFighterProgress(p1);
+    this.syncFighterProgress(p2);
+    this.world.duelIntro = {
+      active: true,
+      p1Name: p1.name,
+      p2Name: p2.name,
+      p1Style: p1.style.key,
+      p2Style: p2.style.key,
+      p1Level: p1.level || 1,
+      p2Level: p2.level || 1,
+      p1Streak: p1.winStreak || 0,
+      p2Streak: p2.winStreak || 0,
+      modeLabel,
+      subLabel,
+      timer: 1.35,
+      maxTimer: 1.35,
+    };
+    AudioFX.announcerGong();
     this.emitHud();
   }
 
@@ -705,11 +799,14 @@ export class KiClashEngine {
       fighter.name = result.added;
       fighter.style = FIGHTER_STYLES[assignedStyle];
       fighter.hueShift = hueShift;
+      this.syncFighterProgress(fighter);
       // Only keep in queue if not immediately stepping into the ring
       this.queue = ensureQueueSize(result.queue.slice(1), 6);
     } else {
       this.queue = result.queue;
     }
+
+    this.realJoinedCount += 1;
 
     this.spawnSparks(fighter.x, fighter.y - 68, fighter.style.spark, 14, 175, true);
     this.spawnShockRing(fighter.x, this.world.floorY, fighter.style.spark, 58, 16, 2.8);
@@ -735,6 +832,25 @@ export class KiClashEngine {
       `${result.added} (${STYLE_DISPLAY_NAMES[assignedStyle]}) gabung!`,
       assignedSide === 'p1' ? '#ea580c' : '#0284c7',
     );
+
+    if (
+      shouldTriggerAutoPilotTournament({
+        autoPilot: this.settings.autoPilotTournament,
+        targetSize: this.settings.autoPilotTournamentSize,
+        queueLength: this.queue.length,
+        realJoinedCount: this.realJoinedCount,
+        tournamentActive: Boolean(this.tournament?.active),
+        bossActive: Boolean(this.world.bossRaid?.active),
+        matchMode: this.matchMode,
+      })
+    ) {
+      this.pushNotif(
+        `AUTO-PILOT: Antrean penuh! Turnamen ${this.settings.autoPilotTournamentSize}P dimulai!`,
+        '#f59e0b',
+      );
+      this.startTournament(this.settings.autoPilotTournamentSize);
+      return;
+    }
     this.emitHud();
   }
 
@@ -1148,6 +1264,7 @@ export class KiClashEngine {
     const rank = this.getRankForName(user);
     const rankLabel = rank.tier >= 2 ? rank.label : undefined;
     const role = computeViewerTitle(this.viewerActionCounts.get(user.toLowerCase()));
+    const level = this.viewerProgress[user.toLowerCase()]?.level;
     this.chatLogs = [
       ...this.chatLogs.slice(-3),
       {
@@ -1158,6 +1275,7 @@ export class KiClashEngine {
         color,
         team,
         streak,
+        level: level && level >= 2 ? level : undefined,
         rankLabel,
         roleBadge: role?.label,
         roleColor: role?.color,
@@ -1237,12 +1355,47 @@ export class KiClashEngine {
     }
 
     this.addViewerScore(user, 1);
+    if (!isAutoCrowd) {
+      this.awardViewerProgressEvent(user, cmd.kind === 'assist' ? 'assist' : 'chat');
+    }
     const streak = (this.viewerCommandCounts.get(userKey) || 0) + 1;
     this.viewerCommandCounts.set(userKey, streak);
     const prevRoundCount = this.roundChatCounts[userKey]?.count || 0;
     this.roundChatCounts[userKey] = { name: user, count: prevRoundCount + 1 };
     const prevSessionCount = this.sessionChatCounts[userKey]?.count || 0;
     this.sessionChatCounts[userKey] = { name: user, count: prevSessionCount + 1 };
+
+    if (cmd.kind === 'mode_survival') {
+      this.pushChatLog(user, cleanText, 'SURVIVAL', '#f97316', undefined, streak);
+      if (this.matchMode !== 'survival' && this.canRunChatAction('mode_survival', 4000)) {
+        this.setMatchMode('survival');
+      } else if (this.survival?.active) {
+        this.pushNotif(`${user}: Survival Wave ${this.survival.wave}!`, '#f97316');
+      }
+      this.bumpChatHype(user);
+      this.emitHud();
+      return;
+    }
+
+    if (cmd.kind === 'tag_swap') {
+      const tagSide = this.resolveChatSide(userKey, cmd.side);
+      if (this.matchMode === 'tag2v2' && this.tagTeam?.active) {
+        this.pushChatLog(user, cleanText, 'TAG SWAP', '#06b6d4', tagSide, streak);
+        if (this.canRunChatAction(`tag:${tagSide}`, 1400)) {
+          this.triggerTagSwap(tagSide, user, false);
+        }
+      } else {
+        this.bumpViewerAction(userKey, 'assist');
+        this.pushChatLog(user, cleanText, 'ASSIST!', '#38bdf8', tagSide, streak);
+        if (this.canRunChatAction(`assist:${tagSide}`, 950)) {
+          this.triggerAssistStrike(tagSide, user);
+        }
+      }
+      this.bumpTeamChatBurst(tagSide, user);
+      this.bumpChatHype(user);
+      this.emitHud();
+      return;
+    }
 
     if (cmd.kind === 'arena_vote') {
       this.arenaVotes[cmd.theme] = (this.arenaVotes[cmd.theme] || 0) + 1;
@@ -1566,6 +1719,8 @@ export class KiClashEngine {
     this.arenaEventTimer = 15;
     this.world.p1 = makeFighter('p1', name1, 0, style1, w, floorY, this.settings.fighterMaxHp);
     this.world.p2 = makeFighter('p2', name2, 0, style2, w, floorY, this.settings.fighterMaxHp);
+    this.syncFighterProgress(this.world.p1);
+    this.syncFighterProgress(this.world.p2);
     this.world.assistStrikers = [];
     this.roundFighterDamage = { p1: 0, p2: 0 };
     this.roundViewerDamage = {};
@@ -1577,6 +1732,7 @@ export class KiClashEngine {
     this.roundRecap = null;
     this.desperatePromptSent = false;
     this.world.koBanner = null;
+    this.world.duelIntro = null;
     this.world.transformSeq = null;
     this.world.beamClash = null;
     this.world.ultimateSeq = null;
@@ -1684,6 +1840,7 @@ export class KiClashEngine {
     const caster = side === 'p1' ? p1 : p2;
     const target = side === 'p1' ? p2 : p1;
     const meta = ULTIMATE_MOVES[caster.style.key];
+    const timings = getUltimatePhaseTimings(caster.style.key);
 
     this.world.flurryClash = null;
     this.world.kiOrbs = [];
@@ -1711,8 +1868,8 @@ export class KiClashEngine {
       styleKey: caster.style.key,
       moveName: meta.name,
       phase: 'charge',
-      timer: 0.65,
-      maxTimer: 0.65,
+      timer: timings.chargeSec,
+      maxTimer: timings.chargeSec,
       hitDone: false,
       ringCd: 0,
       sphereX: caster.x + caster.facing * 20,
@@ -1720,7 +1877,7 @@ export class KiClashEngine {
     };
 
     this.spawnLevitatingRocks(caster.x, 7);
-    AudioFX.chargeBeam();
+    AudioFX.ultimateCharge(caster.style.key);
     AudioFX.announce('ultimate', meta.name);
     this.pushNotif(`${sender || caster.name}: ${meta.name}!`, meta.color);
     this.emitHud();
@@ -1930,11 +2087,202 @@ export class KiClashEngine {
     this.emitHud();
   }
 
+  public setMatchMode(mode: MatchMode): void {
+    AudioFX.unlock();
+    if (this.world.bossRaid?.active) {
+      this.endBossRaid(false);
+    }
+    if (mode !== '1v1' && this.tournament) {
+      this.tournament = null;
+    }
+    this.matchMode = mode;
+    if (mode === '1v1') {
+      this.survival = null;
+      this.tagTeam = null;
+      this.resetArena();
+      this.triggerDuelIntro('1v1 DUEL', `${this.world.p1.name} VS ${this.world.p2.name}`);
+      return;
+    }
+    if (mode === 'survival') {
+      this.startSurvivalMode();
+      return;
+    }
+    this.startTag2v2Mode();
+  }
+
+  public startSurvivalMode(): void {
+    AudioFX.unlock();
+    if (this.world.bossRaid?.active) {
+      this.endBossRaid(false);
+    }
+    this.tournament = null;
+    this.matchMode = 'survival';
+    this.tagTeam = null;
+    this.resetArena();
+    const targetMaxHp = sanitizeFighterMaxHp(this.settings.fighterMaxHp);
+    const waveHp = computeSurvivalChallengerHp(targetMaxHp, 1);
+    this.world.p1.maxHp = targetMaxHp;
+    this.world.p1.hp = targetMaxHp;
+    this.world.p1.displayHp = targetMaxHp;
+    this.world.p2.maxHp = waveHp;
+    this.world.p2.hp = waveHp;
+    this.world.p2.displayHp = waveHp;
+    this.survival = {
+      active: true,
+      championName: this.world.p1.name,
+      wave: 1,
+      bestWave: this.survivalBestWave,
+      defeatedCount: 0,
+    };
+    this.pushNotif(`MODE SURVIVAL DIMULAI! ${this.world.p1.name} Bertahan!`, '#f97316');
+    this.triggerDuelIntro('SURVIVAL WAVE 1', `${this.world.p1.name} VS ${this.world.p2.name}`);
+  }
+
+  private buildTagSlot(name: string, excludeStyles: FighterStyleKey[], maxHp: number): TagTeamSlot {
+    const clean = sanitizeViewerName(name, 12) || 'Partner';
+    const key = clean.toLowerCase();
+    const existing = this.viewerStyles.get(key);
+    const styleKey =
+      existing && !excludeStyles.includes(existing)
+        ? existing
+        : pickStyleForViewer(clean, excludeStyles[0], excludeStyles);
+    this.viewerStyles.set(key, styleKey);
+    const prof = getViewerProgressOrDefault(this.viewerProgress, clean);
+    return {
+      name: clean,
+      styleKey,
+      hueShift: this.viewerHueShifts.get(key) ?? 0,
+      hp: maxHp,
+      maxHp,
+      ko: false,
+      level: prof.level,
+      winStreak: prof.winStreak,
+    };
+  }
+
+  private createTagTeamPartners(): TagTeamState {
+    const targetMaxHp = sanitizeFighterMaxHp(this.settings.fighterMaxHp);
+    const activeNames = new Set([this.world.p1.name.toLowerCase(), this.world.p2.name.toLowerCase()]);
+    this.queue = ensureQueueSize(this.queue, 6);
+    const pickPartnerName = (): string => {
+      const idx = this.queue.findIndex((n) => !activeNames.has(n.toLowerCase()));
+      if (idx >= 0) {
+        const [picked] = this.queue.splice(idx, 1);
+        activeNames.add(picked.toLowerCase());
+        return picked;
+      }
+      const fallback = DEFAULT_NAMES.find((n) => !activeNames.has(n.toLowerCase())) || 'Zane';
+      activeNames.add(fallback.toLowerCase());
+      return fallback;
+    };
+    const p1PartnerName = pickPartnerName();
+    const p2PartnerName = pickPartnerName();
+    this.queue = ensureQueueSize(this.queue, 6);
+    const p1Partner = this.buildTagSlot(p1PartnerName, [this.world.p1.style.key], targetMaxHp);
+    const p2Partner = this.buildTagSlot(p2PartnerName, [this.world.p2.style.key, p1Partner.styleKey], targetMaxHp);
+    return {
+      active: true,
+      p1Partner,
+      p2Partner,
+      p1Swaps: 0,
+      p2Swaps: 0,
+    };
+  }
+
+  public startTag2v2Mode(): void {
+    AudioFX.unlock();
+    if (this.world.bossRaid?.active) {
+      this.endBossRaid(false);
+    }
+    this.tournament = null;
+    this.matchMode = 'tag2v2';
+    this.survival = null;
+    this.resetArena();
+    this.tagTeam = this.createTagTeamPartners();
+    this.pushNotif('MODE 2v2 TAG CLASH! Ketik TAG / TUKAR di chat!', '#06b6d4');
+    this.triggerDuelIntro(
+      '2v2 TAG CLASH',
+      `${this.world.p1.name} & ${this.tagTeam.p1Partner.name} VS ${this.world.p2.name} & ${this.tagTeam.p2Partner.name}`,
+    );
+  }
+
+  public triggerTagSwap(side: FighterSide, sender = 'Penonton', isRescue = false): boolean {
+    if (this.matchMode !== 'tag2v2' || !this.tagTeam?.active) return false;
+    if (!isRescue && (this.world.koBanner || this.world.beamClash || this.world.ultimateSeq || this.world.flurryClash)) {
+      return false;
+    }
+    const partner = side === 'p1' ? this.tagTeam.p1Partner : this.tagTeam.p2Partner;
+    if (partner.ko || partner.hp <= 0) return false;
+
+    const active = side === 'p1' ? this.world.p1 : this.world.p2;
+    const activeProf = getViewerProgressOrDefault(this.viewerProgress, active.name);
+
+    const outgoing: TagTeamSlot = {
+      name: active.name,
+      styleKey: active.style.key,
+      hueShift: active.hueShift ?? 0,
+      hp: Math.max(0, Math.round(active.hp)),
+      maxHp: active.maxHp,
+      ko: isRescue || active.hp <= 0,
+      level: activeProf.level,
+      winStreak: activeProf.winStreak,
+    };
+
+    if (side === 'p1') {
+      this.tagTeam.p1Partner = outgoing;
+      this.tagTeam.p1Swaps += 1;
+    } else {
+      this.tagTeam.p2Partner = outgoing;
+      this.tagTeam.p2Swaps += 1;
+    }
+
+    active.name = partner.name;
+    active.style = FIGHTER_STYLES[partner.styleKey];
+    active.hueShift = partner.hueShift;
+    active.maxHp = partner.maxHp;
+    active.hp = Math.max(1, partner.hp);
+    active.displayHp = active.hp;
+    active.state = 'idle';
+    active.action = null;
+    active.burnTimer = 0;
+    active.chillTimer = 0;
+    active.shockTimer = 0;
+    active.vanishFlash = 0.22;
+    active.transformFlash = 0.3;
+    active.vx = active.facing * 125;
+    active.vy = -135;
+    active.isAirborne = true;
+    this.syncFighterProgress(active);
+
+    AudioFX.vanish();
+    AudioFX.playElementStinger(partner.styleKey);
+    this.spawnShockRing(active.x, this.world.floorY, active.style.spark, 88, 22, 3.6);
+    this.spawnSparks(active.x, active.y - 62, active.style.spark, 18, 230, true);
+    this.addFloatText(
+      active.x,
+      active.y - 246,
+      isRescue ? `TAG RESCUE! ${active.name.toUpperCase()}` : `TAG MASUK! ${active.name.toUpperCase()}`,
+      active.style.spark,
+      16,
+    );
+    this.pushNotif(
+      isRescue
+        ? `TAG RESCUE! ${active.name} ganti ${outgoing.name} yang KO!`
+        : `${sender}: ${active.name} tukar masuk ganti ${outgoing.name}!`,
+      '#06b6d4',
+    );
+    this.emitHud();
+    return true;
+  }
+
   public startTournament(size: TournamentSize = 4): void {
     AudioFX.unlock();
     if (this.world.bossRaid?.active) {
       this.endBossRaid(false);
     }
+    this.matchMode = '1v1';
+    this.survival = null;
+    this.tagTeam = null;
     const entrants = [this.world.p1.name, this.world.p2.name, ...this.queue];
     this.tournament = createTournamentBracket(entrants, size);
     const firstMatch = getCurrentTournamentMatch(this.tournament);
@@ -1943,8 +2291,12 @@ export class KiClashEngine {
     }
     const label = formatTournamentRoundLabel(this.tournament.round, this.tournament.maxRounds);
     this.pushNotif(`TURNAMEN ${size} PEMAIN DIMULAI! · ${label}`, '#f59e0b');
-    AudioFX.announcerGong();
-    this.emitHud();
+    if (firstMatch) {
+      this.triggerDuelIntro(`TURNAMEN ${size}P · ${label}`, `${firstMatch.p1} VS ${firstMatch.p2}`);
+    } else {
+      AudioFX.announcerGong();
+      this.emitHud();
+    }
   }
 
   public stopTournament(): void {
@@ -1971,6 +2323,8 @@ export class KiClashEngine {
     const f2 = makeFighter('p2', match.p2, 0, p2Style, w, floorY, targetMaxHp);
     f1.hueShift = this.viewerHueShifts.get(p1Key) ?? 0;
     f2.hueShift = this.viewerHueShifts.get(p2Key) ?? 0;
+    this.syncFighterProgress(f1);
+    this.syncFighterProgress(f2);
     this.world.p1 = f1;
     this.world.p2 = f2;
     this.world.koBanner = null;
@@ -2002,13 +2356,16 @@ export class KiClashEngine {
   }
 
   private emitHud(): void {
-    const { beamClash, ultimateSeq, transformSeq, p1, p2, koBanner } = this.world;
+    const { beamClash, ultimateSeq, transformSeq, p1, p2, koBanner, duelIntro } = this.world;
     const leaderboardWithRank = getTopLeaderboard(this.leaderboard, 4).map((row) => {
       const rank = this.getRankForName(row.name);
+      const prof = this.viewerProgress[row.name.toLowerCase()];
       return {
         ...row,
         rankLabel: rank.tier >= 2 ? rank.label : undefined,
         rankColor: rank.color,
+        level: prof?.level || 1,
+        winStreak: prof?.winStreak || 0,
       };
     });
     const topSupporters = getTopSupporters(this.sessionChatCounts, 3).map((row) => {
@@ -2027,6 +2384,17 @@ export class KiClashEngine {
       commanderWelcome: this.commanderWelcome,
       returningBanner: this.returningBanner,
       tournament: this.tournament ? { ...this.tournament, matches: this.tournament.matches.map((m) => ({ ...m })), winners: this.tournament.winners.slice() } : null,
+      matchMode: this.matchMode,
+      survival: this.survival ? { ...this.survival } : null,
+      tagTeam: this.tagTeam
+        ? {
+            ...this.tagTeam,
+            p1Partner: { ...this.tagTeam.p1Partner },
+            p2Partner: { ...this.tagTeam.p2Partner },
+          }
+        : null,
+      duelIntro: duelIntro ? { ...duelIntro } : null,
+      autoPilotActive: this.settings.autoPilotTournament,
       transformCutin: transformSeq ? { ...transformSeq } : null,
       votes: { ...this.votes },
       likeGoal: { ...this.likeGoal },
@@ -2042,6 +2410,10 @@ export class KiClashEngine {
       p2Name: p2.name,
       p1Style: p1.style.key,
       p2Style: p2.style.key,
+      p1Level: p1.level || 1,
+      p2Level: p2.level || 1,
+      p1Streak: p1.winStreak || 0,
+      p2Streak: p2.winStreak || 0,
       p1Hp: Math.ceil(p1.hp),
       p2Hp: Math.ceil(p2.hp),
       p1MaxHp: p1.maxHp,
@@ -2455,6 +2827,16 @@ export class KiClashEngine {
   private handleKO(winner: Fighter): void {
     if (this.world.koBanner) return;
     const loser = winner.side === 'p1' ? this.world.p2 : this.world.p1;
+
+    if (this.matchMode === 'tag2v2' && this.tagTeam?.active) {
+      const partner = loser.side === 'p1' ? this.tagTeam.p1Partner : this.tagTeam.p2Partner;
+      if (!partner.ko && partner.hp > 0) {
+        if (this.triggerTagSwap(loser.side, partner.name, true)) {
+          return;
+        }
+      }
+    }
+
     loser.action = null;
     loser.state = 'ko';
     loser.burnTimer = 0;
@@ -2469,6 +2851,29 @@ export class KiClashEngine {
     this.leaderboard = recordLeaderboardWin(this.leaderboard, winner.name);
     saveLeaderboard(this.leaderboard);
     this.addViewerScore(winner.name, 10);
+    this.awardViewerProgressEvent(winner.name, 'win', true);
+    this.awardViewerProgressEvent(loser.name, 'loss', true);
+    this.syncFighterProgress(winner);
+    this.syncFighterProgress(loser);
+
+    if (this.matchMode === 'survival' && this.survival?.active) {
+      if (winner.name.toLowerCase() === this.survival.championName.toLowerCase()) {
+        this.survival.defeatedCount += 1;
+        if (this.survival.wave > this.survivalBestWave) {
+          this.survivalBestWave = this.survival.wave;
+          saveSurvivalBestWave(this.survivalBestWave);
+        }
+        this.survival.bestWave = Math.max(this.survival.bestWave, this.survivalBestWave);
+      } else {
+        this.pushNotif(
+          `SURVIVAL BERAKHIR di Wave ${this.survival.wave}! ${winner.name} jadi Champion baru!`,
+          '#ef4444',
+        );
+        this.survival.championName = winner.name;
+        this.survival.wave = 1;
+        this.survival.defeatedCount = 1;
+      }
+    }
 
     this.world.beamClash = null;
     this.world.ultimateSeq = null;
@@ -2514,7 +2919,7 @@ export class KiClashEngine {
       );
     }
 
-    this.roundRecap = buildRoundRecap({
+    const baseRecap = buildRoundRecap({
       winnerName: winner.name,
       winnerSide: winner.side,
       winnerWins: winner.wins,
@@ -2526,6 +2931,19 @@ export class KiClashEngine {
       overallGifters: this.gifters,
       chatCounts: this.roundChatCounts,
     });
+    this.roundRecap = {
+      ...baseRecap,
+      winnerLevel: winner.level || 1,
+      winnerStreak: winner.winStreak || 1,
+      winnerStyle: winner.style.key,
+      modeBadge: this.tournament?.active
+        ? `TURNAMEN ${this.tournament.size}P`
+        : this.matchMode === 'survival' && this.survival?.active
+          ? `SURVIVAL WAVE ${this.survival.wave}`
+          : this.matchMode === 'tag2v2'
+            ? '2v2 TAG TEAM'
+            : '1v1 DUEL',
+    };
 
     this.world.koBanner = {
       text: `${winner.name} WINS!`,
@@ -2592,11 +3010,27 @@ export class KiClashEngine {
         this.world.craters = [];
         const label = formatTournamentRoundLabel(this.tournament.round, this.tournament.maxRounds);
         this.pushNotif(`${label}: ${nextMatch.p1} VS ${nextMatch.p2}!`, '#f59e0b');
-        this.emitHud();
+        this.triggerDuelIntro(`TURNAMEN · ${label}`, `${nextMatch.p1} VS ${nextMatch.p2}`);
         return;
       }
     } else if (this.tournament && this.tournament.champion) {
       this.tournament = null;
+    }
+
+    if (
+      this.matchMode === '1v1' &&
+      shouldTriggerAutoPilotTournament({
+        autoPilot: this.settings.autoPilotTournament,
+        targetSize: this.settings.autoPilotTournamentSize,
+        queueLength: this.queue.length,
+        realJoinedCount: this.realJoinedCount,
+        tournamentActive: Boolean(this.tournament?.active),
+        bossActive: Boolean(this.world.bossRaid?.active),
+        matchMode: this.matchMode,
+      })
+    ) {
+      this.startTournament(this.settings.autoPilotTournamentSize);
+      return;
     }
 
     this.queue = ensureQueueSize(this.queue, 6);
@@ -2606,6 +3040,22 @@ export class KiClashEngine {
     const loserSide: FighterSide = koBanner && koBanner.winnerSide === 'p1' ? 'p2' : 'p1';
     const survivor = loserSide === 'p2' ? this.world.p1 : this.world.p2;
     const targetMaxHp = sanitizeFighterMaxHp(this.settings.fighterMaxHp);
+
+    let survivalWave = 1;
+    if (this.matchMode === 'survival' && this.survival?.active) {
+      this.survival.wave += 1;
+      survivalWave = this.survival.wave;
+      if (survivalWave > this.survivalBestWave) {
+        this.survivalBestWave = survivalWave;
+        saveSurvivalBestWave(this.survivalBestWave);
+      }
+      this.survival.bestWave = Math.max(this.survival.bestWave, this.survivalBestWave);
+    }
+
+    const challengerMaxHp =
+      this.matchMode === 'survival' && this.survival?.active
+        ? computeSurvivalChallengerHp(targetMaxHp, survivalWave)
+        : targetMaxHp;
 
     const existingStyle = this.viewerStyles.get(nextKey);
     const nextStyle: FighterStyleKey =
@@ -2633,48 +3083,48 @@ export class KiClashEngine {
       nextStyle,
       w,
       floorY,
-      targetMaxHp,
+      challengerMaxHp,
     );
     challenger.hueShift = nextHueShift;
-    if (modMeta.hpStartRatio < 1) {
+    if (modMeta.hpStartRatio < 1 && this.matchMode !== 'survival') {
       challenger.hp = Math.max(120, Math.round(challenger.maxHp * modMeta.hpStartRatio));
       challenger.displayHp = challenger.hp;
     }
 
-    if (loserSide === 'p2') {
-      this.world.p1.maxHp = targetMaxHp;
-      const healed = Math.min(targetMaxHp, this.world.p1.hp + Math.round(targetMaxHp * 0.3));
-      this.world.p1.hp =
-        modMeta.hpStartRatio < 1
+    const applySurvivorHeal = (f: Fighter, posX: number) => {
+      f.maxHp = targetMaxHp;
+      const healed =
+        this.matchMode === 'survival' && this.survival?.active
+          ? computeSurvivalRecovery(f.hp, targetMaxHp)
+          : Math.min(targetMaxHp, f.hp + Math.round(targetMaxHp * 0.3));
+      f.hp =
+        modMeta.hpStartRatio < 1 && this.matchMode !== 'survival'
           ? Math.min(healed, Math.max(120, Math.round(targetMaxHp * modMeta.hpStartRatio)))
           : healed;
-      this.world.p1.displayHp = this.world.p1.hp;
-      this.world.p1.state = 'idle';
-      this.world.p1.action = null;
-      this.world.p1.comboCount = 0;
-      this.world.p1.comboTimer = 0;
-      this.world.p1.x = w * 0.26;
-      this.world.p1.y = floorY;
-      this.world.p1.vx = 0;
-      this.world.p1.vy = 0;
+      f.displayHp = f.hp;
+      f.state = 'idle';
+      f.action = null;
+      f.comboCount = 0;
+      f.comboTimer = 0;
+      f.x = posX;
+      f.y = floorY;
+      f.vx = 0;
+      f.vy = 0;
+    };
+
+    if (loserSide === 'p2') {
+      applySurvivorHeal(this.world.p1, w * 0.26);
       this.world.p2 = challenger;
     } else {
-      this.world.p2.maxHp = targetMaxHp;
-      const healed = Math.min(targetMaxHp, this.world.p2.hp + Math.round(targetMaxHp * 0.3));
-      this.world.p2.hp =
-        modMeta.hpStartRatio < 1
-          ? Math.min(healed, Math.max(120, Math.round(targetMaxHp * modMeta.hpStartRatio)))
-          : healed;
-      this.world.p2.displayHp = this.world.p2.hp;
-      this.world.p2.state = 'idle';
-      this.world.p2.action = null;
-      this.world.p2.comboCount = 0;
-      this.world.p2.comboTimer = 0;
-      this.world.p2.x = w * 0.74;
-      this.world.p2.y = floorY;
-      this.world.p2.vx = 0;
-      this.world.p2.vy = 0;
+      applySurvivorHeal(this.world.p2, w * 0.74);
       this.world.p1 = challenger;
+    }
+
+    this.syncFighterProgress(this.world.p1);
+    this.syncFighterProgress(this.world.p2);
+
+    if (this.matchMode === 'tag2v2') {
+      this.tagTeam = this.createTagTeamPartners();
     }
 
     const prevTheme = this.world.arenaTheme;
@@ -2715,13 +3165,28 @@ export class KiClashEngine {
       this.pushNotif(`ARENA: ${ARENA_META[nextTheme].name.toUpperCase()}!`, '#0284c7');
     }
     const bossInterval = sanitizeBossInterval(this.settings.bossAutoInterval);
-    if (this.settings.autoBossRaid && !this.world.bossRaid && this.roundsPlayed % bossInterval === 0) {
+    const bossIncoming =
+      this.matchMode === '1v1' &&
+      this.settings.autoBossRaid &&
+      !this.world.bossRaid &&
+      this.roundsPlayed % bossInterval === 0;
+    if (bossIncoming) {
       const tId = window.setTimeout(() => {
         this.startBossRaid();
       }, 1600);
       this.timers.push(tId);
+      this.emitHud();
+    } else {
+      const introMode =
+        this.matchMode === 'survival' && this.survival?.active
+          ? `SURVIVAL WAVE ${this.survival.wave}`
+          : this.matchMode === 'tag2v2'
+            ? '2v2 TAG CLASH'
+            : nextMod !== 'normal'
+              ? modMeta.shortTag
+              : '1v1 DUEL';
+      this.triggerDuelIntro(introMode, `${this.world.p1.name} VS ${this.world.p2.name}`);
     }
-    this.emitHud();
   }
 
   public startBossRaid(customHp?: number): void {
@@ -2739,6 +3204,7 @@ export class KiClashEngine {
     this.world.ultimateSeq = null;
     this.world.flurryClash = null;
     this.world.koBanner = null;
+    this.world.duelIntro = null;
     this.world.kiOrbs = [];
     this.world.orbPickups = [];
     this.world.floatTexts = [];
@@ -3449,6 +3915,7 @@ export class KiClashEngine {
       const caster = ult.side === 'p1' ? p1 : p2;
       const target = ult.side === 'p1' ? p2 : p1;
       const meta = ULTIMATE_MOVES[ult.styleKey];
+      const timings = getUltimatePhaseTimings(ult.styleKey);
       ult.timer -= dt;
       this.updateRibbons(p1, dt);
       this.updateRibbons(p2, dt);
@@ -3462,15 +3929,15 @@ export class KiClashEngine {
         this.addTrauma(0.08);
         if (ult.timer <= 0) {
           ult.phase = 'fire';
-          ult.timer = 1.05;
-          ult.maxTimer = 1.05;
+          ult.timer = timings.fireSec;
+          ult.maxTimer = timings.fireSec;
           caster.state = 'ultimateFire';
           ult.sphereX = caster.x + caster.facing * 24;
           ult.sphereY = floorY - 78;
           this.world.impactFlash = 0.09;
           this.world.impactFlashInvert = false;
           this.addTrauma(0.75);
-          AudioFX.beamRoar();
+          AudioFX.ultimateFire(ult.styleKey);
           this.emitHud();
         }
       } else {
@@ -3490,9 +3957,9 @@ export class KiClashEngine {
           this.spawnSparks(target.x, floorY - 68, caster.style.spark, 8, 250, true);
           this.spawnDust(caster.x, floorY, -caster.facing, 2);
         }
-        if (!ult.hitDone && progress > 0.48) {
+        if (!ult.hitDone && progress > timings.impactProgress) {
           ult.hitDone = true;
-          AudioFX.impactBoom();
+          AudioFX.ultimateImpact(ult.styleKey);
           this.applyHit(target, meta.damage, caster, true, target.x, target.y - 68, 340, -210);
           this.addCrater(target.x, 86);
         }
@@ -3983,6 +4450,19 @@ export class KiClashEngine {
         f.torsoTilt += (0.12 - f.torsoTilt) * Math.min(1, dt * 14);
         this.updateRibbons(f, dt);
       }
+    } else if (this.world.duelIntro && this.world.duelIntro.active) {
+      const intro = this.world.duelIntro;
+      intro.timer -= rawDt;
+      p1.bounce += dt * 5.4;
+      p2.bounce += dt * 5.4;
+      p1.auraPhase += dt * 3.0;
+      p2.auraPhase += dt * 3.0;
+      this.updateRibbons(p1, dt);
+      this.updateRibbons(p2, dt);
+      if (intro.timer <= 0) {
+        this.world.duelIntro = null;
+        this.emitHud();
+      }
     } else {
       this.updateFighter(p1, p2, dt);
       this.updateFighter(p2, p1, dt);
@@ -4056,7 +4536,7 @@ export class KiClashEngine {
     }
 
     // Floating Arena Orb Pickups (Senzu / Rage / Instant Awakening)
-    if (!this.world.koBanner && !this.world.beamClash && !this.world.ultimateSeq && !this.world.flurryClash) {
+    if (!this.world.koBanner && !this.world.duelIntro && !this.world.beamClash && !this.world.ultimateSeq && !this.world.flurryClash) {
       this.orbDropTimer -= dt;
       if (this.orbDropTimer <= 0) {
         this.orbDropTimer = 11 + Math.random() * 5;
@@ -4098,7 +4578,7 @@ export class KiClashEngine {
     }
 
     // Random Arena Events (Hujan Orb / Badai Meteor / Badai Ki)
-    if (!this.world.koBanner && !this.world.beamClash && !this.world.ultimateSeq) {
+    if (!this.world.koBanner && !this.world.duelIntro && !this.world.beamClash && !this.world.ultimateSeq) {
       if (this.world.arenaEvent) {
         const ev = this.world.arenaEvent;
         ev.timer -= dt;

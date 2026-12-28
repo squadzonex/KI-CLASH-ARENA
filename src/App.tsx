@@ -4,7 +4,7 @@
  */
 
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { Crown, Flame, Heart, MessageSquare, Settings, Sparkles, Trophy, Volume2, VolumeX } from 'lucide-react';
+import { Crown, Flame, Heart, MessageSquare, Settings, Sparkles, Swords, Trophy, Volume2, VolumeX } from 'lucide-react';
 import {
   ControlDrawer,
   TikTokConnectionState,
@@ -17,6 +17,7 @@ import {
   ARENA_META,
   BOSS_PHASE_META,
   DEFAULT_STUDIO_SETTINGS,
+  FIGHTER_STYLES,
   ROUND_MODIFIER_META,
   STYLE_DISPLAY_NAMES,
   colorForName,
@@ -25,7 +26,7 @@ import {
   parseLiveStudioParams,
 } from './game/rules';
 import { getCutinSpriteUrl } from './game/sprites';
-import { ArenaEventType, HudSnapshot, StudioSettings, TournamentSize } from './game/types';
+import { ArenaEventType, HudSnapshot, MatchMode, StudioSettings, TournamentSize } from './game/types';
 
 function getDefaultWsUrl(): string {
   if (typeof window === 'undefined') return 'ws://localhost:3000/ws';
@@ -57,6 +58,11 @@ const INITIAL_HUD: HudSnapshot = {
   commanderWelcome: null,
   returningBanner: null,
   tournament: null,
+  matchMode: '1v1',
+  survival: null,
+  tagTeam: null,
+  duelIntro: null,
+  autoPilotActive: true,
   transformCutin: null,
   votes: { p1: 0, p2: 0 },
   likeGoal: { current: 0, target: 100, combosTriggered: 0 },
@@ -72,6 +78,10 @@ const INITIAL_HUD: HudSnapshot = {
   p2Name: 'Freya',
   p1Style: 'solar',
   p2Style: 'emerald',
+  p1Level: 1,
+  p2Level: 1,
+  p1Streak: 0,
+  p2Streak: 0,
   p1Hp: 1000,
   p2Hp: 1000,
   p1MaxHp: 1000,
@@ -606,22 +616,58 @@ export default function App() {
             )}
           </div>
 
-          {hud.tournament && (
-            <div className="flex items-center justify-start">
-              <div
-                data-testid="tournament-badge"
-                className="flex items-center gap-1 rounded-md border border-amber-400/60 bg-[#09111a]/90 px-2 py-0.5 text-[8.5px] font-black tracking-wide text-amber-300 shadow"
-              >
-                <Trophy className="h-2.5 w-2.5 shrink-0 text-amber-300" />
-                {hud.tournament.champion ? (
-                  <span>JUARA: {hud.tournament.champion.toUpperCase()}!</span>
-                ) : (
+          {(hud.tournament ||
+            (hud.survival?.active && !hud.bossRaid?.active) ||
+            (hud.tagTeam?.active && !hud.bossRaid?.active) ||
+            (hud.autoPilotActive && !hud.bossRaid?.active && hud.matchMode === '1v1')) && (
+            <div className="flex flex-wrap items-center justify-start gap-1.5">
+              {hud.tournament && (
+                <div
+                  data-testid="tournament-badge"
+                  className="flex items-center gap-1 rounded-md border border-amber-400/60 bg-[#09111a]/90 px-2 py-0.5 text-[8.5px] font-black tracking-wide text-amber-300 shadow"
+                >
+                  <Trophy className="h-2.5 w-2.5 shrink-0 text-amber-300" />
+                  {hud.tournament.champion ? (
+                    <span>JUARA: {hud.tournament.champion.toUpperCase()}!</span>
+                  ) : (
+                    <span>
+                      {formatTournamentRoundLabel(hud.tournament.round, hud.tournament.maxRounds)} ·{' '}
+                      {hud.tournament.matchIndex + 1}/{hud.tournament.matches.length}
+                    </span>
+                  )}
+                </div>
+              )}
+              {hud.survival?.active && !hud.bossRaid?.active && (
+                <div
+                  data-testid="survival-badge"
+                  className="flex items-center gap-1 rounded-md border border-emerald-400/60 bg-[#09111a]/92 px-2 py-0.5 text-[8.5px] font-black tracking-wide text-emerald-300 shadow"
+                >
+                  <Flame className="h-2.5 w-2.5 shrink-0 text-emerald-400" />
                   <span>
-                    {formatTournamentRoundLabel(hud.tournament.round, hud.tournament.maxRounds)} ·{' '}
-                    {hud.tournament.matchIndex + 1}/{hud.tournament.matches.length}
+                    SURVIVAL WAVE {hud.survival.wave} · BEST {hud.survival.bestWave}
                   </span>
+                </div>
+              )}
+              {hud.tagTeam?.active && !hud.bossRaid?.active && (
+                <div
+                  data-testid="tag-mode-badge"
+                  className="flex items-center gap-1 rounded-md border border-cyan-400/60 bg-[#09111a]/92 px-2 py-0.5 text-[8.5px] font-black tracking-wide text-cyan-300 shadow"
+                >
+                  <Swords className="h-2.5 w-2.5 shrink-0 text-cyan-300" />
+                  <span>2v2 TAG CLASH</span>
+                </div>
+              )}
+              {hud.autoPilotActive &&
+                !hud.tournament &&
+                hud.matchMode === '1v1' &&
+                !hud.bossRaid?.active && (
+                  <div
+                    data-testid="autopilot-badge"
+                    className="flex items-center gap-1 rounded-md border border-amber-300/35 bg-[#09111a]/88 px-1.5 py-0.5 text-[8px] font-black tracking-wide text-amber-200"
+                  >
+                    AUTO-PILOT {settings.autoPilotTournamentSize}P
+                  </div>
                 )}
-              </div>
             </div>
           )}
 
@@ -753,6 +799,42 @@ export default function App() {
             </div>
           )}
 
+          {/* 2v2 Tag-Team Reserve Partner Strip */}
+          {hud.tagTeam?.active && !hud.bossRaid?.active && (
+            <div
+              data-testid="tag-partner-strip"
+              className="flex items-center justify-between gap-2 rounded-lg border border-cyan-400/35 bg-[#09111a]/90 px-2 py-1 text-[8px] font-black"
+            >
+              <div className="flex min-w-0 flex-1 items-center gap-1.5">
+                <span className="shrink-0 rounded bg-amber-400/20 px-1 text-[7px] text-amber-300">
+                  CAD P1
+                </span>
+                <span className="truncate text-slate-100">{hud.tagTeam.p1Partner.name}</span>
+                <span
+                  className={`tabular-nums shrink-0 ${
+                    hud.tagTeam.p1Partner.ko ? 'text-rose-400' : 'text-emerald-300'
+                  }`}
+                >
+                  {hud.tagTeam.p1Partner.ko ? 'KO' : `${hud.tagTeam.p1Partner.hp}HP`}
+                </span>
+              </div>
+              <span className="shrink-0 text-[7px] tracking-wider text-cyan-300">TAG / TUKAR</span>
+              <div className="flex min-w-0 flex-1 items-center justify-end gap-1.5">
+                <span
+                  className={`tabular-nums shrink-0 ${
+                    hud.tagTeam.p2Partner.ko ? 'text-rose-400' : 'text-emerald-300'
+                  }`}
+                >
+                  {hud.tagTeam.p2Partner.ko ? 'KO' : `${hud.tagTeam.p2Partner.hp}HP`}
+                </span>
+                <span className="truncate text-slate-100">{hud.tagTeam.p2Partner.name}</span>
+                <span className="shrink-0 rounded bg-sky-400/20 px-1 text-[7px] text-sky-300">
+                  CAD P2
+                </span>
+              </div>
+            </div>
+          )}
+
           {/* Slim Non-Blocking Arena Event OR Champion Bounty Chip */}
           {hud.arenaEvent ? (
             <div className="flex justify-center">
@@ -855,14 +937,23 @@ export default function App() {
                         <span className="min-w-0 truncate text-slate-100">{row.name}</span>
                       </div>
                       <div className="flex shrink-0 items-center gap-1">
-                        {row.rankLabel && (
+                        {row.level && row.level >= 2 && (
+                          <span className="tabular-nums rounded bg-amber-400/18 px-1 text-[6.5px] font-black text-amber-200">
+                            L{row.level}
+                          </span>
+                        )}
+                        {row.winStreak && row.winStreak >= 2 ? (
+                          <span className="tabular-nums rounded bg-orange-500/25 px-1 text-[6.5px] font-black text-orange-300">
+                            {row.winStreak}W
+                          </span>
+                        ) : row.rankLabel ? (
                           <span
                             style={{ backgroundColor: row.rankColor || '#334155' }}
                             className="rounded px-1 text-[6px] font-black text-slate-950"
                           >
                             {row.rankLabel.slice(0, 3)}
                           </span>
-                        )}
+                        ) : null}
                         <span className="tabular-nums font-black text-amber-300">{row.wins}</span>
                       </div>
                     </div>
@@ -1187,6 +1278,91 @@ export default function App() {
           )}
         </div>
 
+        {/* Cinematic VS Duel Intro Card before round start */}
+        {hud.duelIntro?.active && !hud.bossRaid?.active && (
+          <div
+            data-testid="duel-intro-card"
+            role="status"
+            aria-live="polite"
+            className="pointer-events-none absolute top-[34%] right-3 left-3 z-30 flex justify-center"
+          >
+            <div className="animate-notif w-full max-w-[336px] overflow-hidden rounded-2xl border-2 border-amber-400/75 bg-[#080f1a]/95 px-3 py-2.5 shadow-[0_14px_36px_rgba(0,0,0,0.85)]">
+              <div className="flex items-center justify-between border-b border-white/10 pb-1 text-[8px] font-black tracking-widest">
+                <span className="text-amber-300">{hud.duelIntro.modeLabel}</span>
+                <span className="text-slate-300">{hud.duelIntro.subLabel}</span>
+              </div>
+              <div className="mt-2 grid grid-cols-[1fr_auto_1fr] items-center gap-2">
+                <div className="min-w-0 text-left">
+                  <div className="flex items-center gap-1">
+                    <span className="rounded bg-amber-400/20 px-1 text-[7.5px] font-black text-amber-300">
+                      LV.{hud.duelIntro.p1Level}
+                    </span>
+                    {hud.duelIntro.p1Streak >= 2 && (
+                      <span className="rounded bg-orange-500/25 px-1 text-[7.5px] font-black text-orange-300">
+                        {hud.duelIntro.p1Streak}W
+                      </span>
+                    )}
+                  </div>
+                  <div
+                    className="font-anime mt-0.5 truncate text-[16px] leading-tight font-black text-white"
+                    style={{ textShadow: `0 2px 0 #080f1a, 0 0 12px ${FIGHTER_STYLES[hud.duelIntro.p1Style].spark}` }}
+                  >
+                    {hud.duelIntro.p1Name}
+                  </div>
+                  <div
+                    style={{ color: FIGHTER_STYLES[hud.duelIntro.p1Style].spark }}
+                    className="text-[8.5px] font-extrabold tracking-wider uppercase"
+                  >
+                    {STYLE_DISPLAY_NAMES[hud.duelIntro.p1Style]}
+                  </div>
+                </div>
+
+                <div className="flex flex-col items-center px-1">
+                  <span
+                    className="font-anime text-[22px] leading-none font-black text-amber-300 italic"
+                    style={{ textShadow: '0 3px 0 #091018', WebkitTextStroke: '1px #091018' }}
+                  >
+                    VS
+                  </span>
+                </div>
+
+                <div className="min-w-0 text-right">
+                  <div className="flex items-center justify-end gap-1">
+                    {hud.duelIntro.p2Streak >= 2 && (
+                      <span className="rounded bg-orange-500/25 px-1 text-[7.5px] font-black text-orange-300">
+                        {hud.duelIntro.p2Streak}W
+                      </span>
+                    )}
+                    <span className="rounded bg-sky-400/20 px-1 text-[7.5px] font-black text-sky-300">
+                      LV.{hud.duelIntro.p2Level}
+                    </span>
+                  </div>
+                  <div
+                    className="font-anime mt-0.5 truncate text-[16px] leading-tight font-black text-white"
+                    style={{ textShadow: `0 2px 0 #080f1a, 0 0 12px ${FIGHTER_STYLES[hud.duelIntro.p2Style].spark}` }}
+                  >
+                    {hud.duelIntro.p2Name}
+                  </div>
+                  <div
+                    style={{ color: FIGHTER_STYLES[hud.duelIntro.p2Style].spark }}
+                    className="text-[8.5px] font-extrabold tracking-wider uppercase"
+                  >
+                    {STYLE_DISPLAY_NAMES[hud.duelIntro.p2Style]}
+                  </div>
+                </div>
+              </div>
+              <div className="mt-2 h-1 w-full overflow-hidden rounded-full bg-slate-800">
+                <div
+                  className="h-full bg-gradient-to-r from-amber-400 via-white to-sky-400 transition-[width] duration-75"
+                  style={{
+                    width: `${Math.max(0, Math.min(100, (hud.duelIntro.timer / Math.max(0.1, hud.duelIntro.maxTimer)) * 100))}%`,
+                  }}
+                />
+              </div>
+            </div>
+          </div>
+        )}
+
         {/* Round MVP Recap Card during KO banner transition */}
         {hud.roundRecap && !hud.bossRaid?.active && (
           <div
@@ -1195,13 +1371,33 @@ export default function App() {
             aria-live="polite"
             className="pointer-events-none absolute bottom-[72px] right-2.5 left-2.5 z-30 flex justify-center"
           >
-            <div className="animate-notif flex w-full max-w-[340px] flex-col rounded-xl border border-amber-400/50 bg-[#09111a]/95 px-2.5 py-2 shadow-2xl">
-              <div className="flex items-center justify-between border-b border-white/10 pb-1">
-                <span className="text-[9px] font-black tracking-wider text-amber-300">
-                  REKAP RONDE · {hud.roundRecap.winnerName.toUpperCase()} ({hud.roundRecap.winnerWins}W)
-                </span>
-                <span className="tabular-nums rounded bg-amber-400/20 px-1 text-[7.5px] font-black text-amber-300">
-                  KO FINISHER
+            <div
+              style={{
+                borderColor: hud.roundRecap.winnerStyle
+                  ? `${FIGHTER_STYLES[hud.roundRecap.winnerStyle].spark}99`
+                  : undefined,
+              }}
+              className="animate-notif flex w-full max-w-[340px] flex-col rounded-xl border-2 border-amber-400/65 bg-[#09111a]/96 px-2.5 py-2 shadow-2xl"
+            >
+              <div className="flex items-center justify-between gap-1.5 border-b border-white/10 pb-1">
+                <div className="flex min-w-0 items-center gap-1">
+                  <Crown className="h-3 w-3 shrink-0 text-amber-300" />
+                  <span className="truncate text-[9.5px] font-black tracking-wider text-amber-300">
+                    {hud.roundRecap.winnerName.toUpperCase()} ({hud.roundRecap.winnerWins}W)
+                  </span>
+                  {hud.roundRecap.winnerLevel && hud.roundRecap.winnerLevel >= 1 && (
+                    <span className="tabular-nums shrink-0 rounded bg-white/15 px-1 text-[7px] font-black text-white">
+                      LV.{hud.roundRecap.winnerLevel}
+                    </span>
+                  )}
+                  {hud.roundRecap.winnerStreak && hud.roundRecap.winnerStreak >= 2 && (
+                    <span className="tabular-nums shrink-0 rounded bg-orange-500/30 px-1 text-[7px] font-black text-orange-200">
+                      {hud.roundRecap.winnerStreak}W STREAK
+                    </span>
+                  )}
+                </div>
+                <span className="tabular-nums shrink-0 rounded bg-amber-400/20 px-1.5 py-0.2 text-[7.5px] font-black text-amber-300">
+                  {hud.roundRecap.modeBadge || 'KO FINISHER'}
                 </span>
               </div>
               <div className="mt-1 flex items-center justify-between gap-1 text-[8.5px]">
@@ -1267,6 +1463,11 @@ export default function App() {
                   {msg.rankLabel && (
                     <span className="shrink-0 rounded bg-white/15 px-1 text-[7px] font-black text-amber-200">
                       {msg.rankLabel}
+                    </span>
+                  )}
+                  {msg.level && msg.level >= 2 && (
+                    <span className="tabular-nums shrink-0 rounded bg-amber-400/18 px-1 text-[7px] font-black text-amber-200">
+                      L{msg.level}
                     </span>
                   )}
                   {msg.roleBadge && (
@@ -1489,6 +1690,8 @@ export default function App() {
               engineRef.current?.startTournament(size)
             }
             onStopTournament={() => engineRef.current?.stopTournament()}
+            onSetMatchMode={(mode: MatchMode) => engineRef.current?.setMatchMode(mode)}
+            onTriggerTagSwap={(side) => engineRef.current?.triggerTagSwap(side, 'Host')}
             onToggleLiveMode={handleToggleLiveMode}
             onReset={() => engineRef.current?.resetArena()}
           />
