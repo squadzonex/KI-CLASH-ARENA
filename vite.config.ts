@@ -82,8 +82,7 @@ export default defineConfig(({command}) => {
           ],
         },
         devOptions: {
-          enabled: true,
-          type: 'module',
+          enabled: false,
         },
       }),
       {
@@ -148,6 +147,9 @@ export default defineConfig(({command}) => {
     server: {
       // Allow AI Studio preview proxy hosts (*.run.app) and local/LAN TikTok Live Studio hosts.
       allowedHosts: true as const,
+      warmup: {
+        clientFiles: ['./src/App.tsx', './src/game/engine.ts', './src/game/renderer.ts'],
+      },
       // HMR is disabled in AI Studio via DISABLE_HMR env var.
       // Do not modify—file watching is disabled to prevent flickering during agent edits.
       hmr: process.env.DISABLE_HMR !== 'true',

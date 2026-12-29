@@ -1,4 +1,4 @@
-import { ARENA_META, BOSS_PHASE_META, ELEMENT_PERKS, colorForName, computeChampionBounty, isFighterEnraged, layoutNameplates } from './rules';
+import { ARENA_META, BOSS_PHASE_META, ELEMENT_PERKS, FIGHTER_STYLES, colorForName, computeChampionBounty, computeKiAuraTransition, isFighterEnraged, layoutNameplates } from './rules';
 import {
   SpritePoseKey,
   VfxSpriteKey,
@@ -421,14 +421,21 @@ function drawOrganicKiAura(
   ctx: CanvasRenderingContext2D,
   f: Fighter,
   time: number,
+  floorY: number,
   bgMode: ArenaWorld['backgroundMode'] = 'normal',
 ): void {
   if (f.state === 'ko') return;
   drawTierBattleAura(ctx, f, time, bgMode);
   const enraged = isFighterEnraged(f);
+  const transition = computeKiAuraTransition({
+    enraged,
+    powerTimer: f.powerTimer,
+    transformFlash: f.transformFlash,
+    transformDuration: f.transformDuration,
+  });
 
   // Calm state: NO blazing Ki aura! Only a faint tense warning glow once Rage >= 65%
-  if (!enraged) {
+  if (!transition.active) {
     if (f.rage >= 65 && bgMode !== 'transparent') {
       const chargeRatio = (f.rage - 65) / 35;
       ctx.save();
@@ -446,7 +453,19 @@ function drawOrganicKiAura(
     return;
   }
 
-  const s = Math.max(1.15, f.auraScale);
+  // Dramatic radial spotlight contrast around fighter during Ki gather & eruption
+  if (transition.vignetteAlpha > 0.01 && bgMode === 'normal') {
+    ctx.save();
+    const vig = ctx.createRadialGradient(f.x, f.y - 68, 46, f.x, f.y - 68, 280);
+    vig.addColorStop(0, 'rgba(4, 8, 18, 0)');
+    vig.addColorStop(0.55, `rgba(4, 8, 18, ${(transition.vignetteAlpha * 0.55).toFixed(3)})`);
+    vig.addColorStop(1, `rgba(2, 5, 14, ${transition.vignetteAlpha.toFixed(3)})`);
+    ctx.fillStyle = vig;
+    ctx.fillRect(f.x - 420, f.y - 640, 840, 740);
+    ctx.restore();
+  }
+
+  const s = Math.max(0.75, f.auraScale * transition.scaleBoost);
   const auraKey: VfxSpriteKey =
     f.style.key === 'solar' || f.style.key === 'crimson' || f.style.key === 'amber'
       ? 'aura_solar'
@@ -467,36 +486,192 @@ function drawOrganicKiAura(
   // Use additive glow on the rich painted canyon; keep source-over on chroma/transparent so colors never clip into green!
   ctx.globalCompositeOperation = bgMode === 'normal' ? 'lighter' : 'source-over';
 
-  // Vertical golden/cyan/pink Ki eruption pillar during initial transformation flash
-  if (f.transformFlash > 0 && bgMode !== 'transparent') {
-    const tf = Math.min(1, f.transformFlash / 0.7);
+  // Phase 1 (Gather): Contracting spinning Ki compression core & inward needles
+  if (transition.gatherIntensity > 0.02 && bgMode !== 'transparent') {
+    const gPow = transition.gatherIntensity;
+    const shrink = 1 - transition.gatherProgress * 0.68;
+    const coreX = f.x;
+    const coreY = f.y - 66;
+    const ringR = 54 * shrink + Math.sin(time * 42) * 3;
     ctx.save();
-    ctx.globalAlpha = tf * 0.85;
-    const beamGrad = ctx.createLinearGradient(f.x - 58, 0, f.x + 58, 0);
-    beamGrad.addColorStop(0, f.style.auraOuter + '0)');
-    beamGrad.addColorStop(0.5, f.style.spark);
-    beamGrad.addColorStop(1, f.style.auraOuter + '0)');
-    ctx.fillStyle = beamGrad;
-    ctx.fillRect(f.x - 58 * tf, -60, 116 * tf, f.y + 80);
+    ctx.globalAlpha = 0.85 * gPow;
+    const coreGrad = ctx.createRadialGradient(coreX, coreY, 2, coreX, coreY, ringR * 1.45);
+    coreGrad.addColorStop(0, '#ffffff');
+    coreGrad.addColorStop(0.35, f.style.spark);
+    coreGrad.addColorStop(1, f.style.auraOuter + '0)');
+    ctx.fillStyle = coreGrad;
+    ctx.beginPath();
+    ctx.arc(coreX, coreY, ringR * 1.45, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Rotating compression halo ring
+    ctx.translate(coreX, coreY);
+    ctx.rotate(-time * 9.5);
+    ctx.strokeStyle = '#ffffff';
+    ctx.lineWidth = 2.6;
+    ctx.setLineDash([12, 8]);
+    ctx.beginPath();
+    ctx.arc(0, 0, Math.max(10, ringR), 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.setLineDash([]);
+
+    // Inward converging rays
+    ctx.strokeStyle = f.style.spark;
+    ctx.lineWidth = 2;
+    for (let i = 0; i < 8; i++) {
+      const a = (i / 8) * Math.PI * 2;
+      const rIn = Math.max(8, ringR * 0.35);
+      const rOut = Math.max(18, ringR * 1.85);
+      ctx.beginPath();
+      ctx.moveTo(Math.cos(a) * rOut, Math.sin(a) * rOut);
+      ctx.lineTo(Math.cos(a) * rIn, Math.sin(a) * rIn);
+      ctx.stroke();
+    }
     ctx.restore();
   }
 
-  if (auraImg) {
-    const flickerX = 1 + Math.sin(time * 24 + f.bounce) * 0.045;
-    const flickerY = 1 + Math.cos(time * 29 + f.auraPhase) * 0.055;
-    const clampedS = Math.min(1.36, s);
-    const baseW = (f.style.key === 'solar' ? 148 : 138) * clampedS;
-    const baseH = 208 * clampedS;
+  // Phase 2 (Eruption): Multi-layered tapered anime Ki eruption pillar + rising streaks
+  if (transition.pillarIntensity > 0.01 && bgMode !== 'transparent') {
+    const tf = transition.pillarIntensity;
+    const pulseW = 1 + Math.sin(time * 48) * 0.08;
+    const outerHalfW = (54 + tf * 28) * pulseW;
+    const innerHalfW = (18 + tf * 10) * pulseW;
+    const topY = f.y - 440;
+    ctx.save();
+
+    // Soft outer elemental energy column (fades gracefully vertically toward top)
+    const beamGrad = ctx.createLinearGradient(f.x - outerHalfW, 0, f.x + outerHalfW, 0);
+    beamGrad.addColorStop(0, f.style.auraOuter + '0)');
+    beamGrad.addColorStop(0.28, f.style.auraMid + '0.52)');
+    beamGrad.addColorStop(0.5, f.style.spark);
+    beamGrad.addColorStop(0.72, f.style.auraMid + '0.52)');
+    beamGrad.addColorStop(1, f.style.auraOuter + '0)');
+    ctx.globalAlpha = tf * 0.88;
+    ctx.fillStyle = beamGrad;
+    ctx.beginPath();
+    ctx.moveTo(f.x - outerHalfW * 1.12, f.y + 8);
+    ctx.lineTo(f.x - outerHalfW * 0.56, topY);
+    ctx.lineTo(f.x + outerHalfW * 0.56, topY);
+    ctx.lineTo(f.x + outerHalfW * 1.12, f.y + 8);
+    ctx.closePath();
+    ctx.fill();
+
+    // Blazing white-hot inner plasma shaft
+    const coreGrad = ctx.createLinearGradient(f.x - innerHalfW, 0, f.x + innerHalfW, 0);
+    coreGrad.addColorStop(0, 'rgba(255,255,255,0)');
+    coreGrad.addColorStop(0.5, '#ffffff');
+    coreGrad.addColorStop(1, 'rgba(255,255,255,0)');
+    ctx.globalAlpha = Math.min(1, tf * 1.05);
+    ctx.fillStyle = coreGrad;
+    ctx.beginPath();
+    ctx.moveTo(f.x - innerHalfW, f.y + 4);
+    ctx.lineTo(f.x - innerHalfW * 0.45, topY + 40);
+    ctx.lineTo(f.x + innerHalfW * 0.45, topY + 40);
+    ctx.lineTo(f.x + innerHalfW, f.y + 4);
+    ctx.closePath();
+    ctx.fill();
+
+    // Upward kinetic pillar light streaks
+    ctx.strokeStyle = '#ffffff';
+    ctx.lineCap = 'round';
+    for (let i = 0; i < 6; i++) {
+      const offsetFrac = ((i * 0.37) % 1) - 0.5;
+      const sx = f.x + offsetFrac * outerHalfW * 1.15;
+      const cycle = ((time * 4.4 + i * 0.23) % 1);
+      const sy = f.y + 10 - cycle * 360;
+      ctx.globalAlpha = tf * (1 - cycle) * 0.85;
+      ctx.lineWidth = i % 2 === 0 ? 2.4 : 1.5;
+      ctx.beginPath();
+      ctx.moveTo(sx, sy);
+      ctx.lineTo(sx - offsetFrac * 8, sy - 42 - (i % 3) * 16);
+      ctx.stroke();
+    }
+
+    // Ground eruption blast disk
+    const groundBlast = ctx.createRadialGradient(f.x, f.y + 2, 4, f.x, f.y + 2, outerHalfW * 1.65);
+    groundBlast.addColorStop(0, '#ffffff');
+    groundBlast.addColorStop(0.38, f.style.spark);
+    groundBlast.addColorStop(1, f.style.auraOuter + '0)');
+    ctx.globalAlpha = tf * 0.9;
+    ctx.fillStyle = groundBlast;
+    ctx.beginPath();
+    ctx.ellipse(f.x, f.y + 2, outerHalfW * 1.65, 22 + tf * 10, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  }
+
+  // Swirling ground Ki vortex anchored cleanly to the arena floor plane (never floats mid-air!)
+  const opacity = transition.auraOpacity;
+  if (opacity > 0.04 && bgMode !== 'transparent') {
+    const heightAbove = Math.max(0, floorY - f.y);
+    const groundScale = Math.max(0.45, 1 - heightAbove / 260);
+    const vortexR = 38 * Math.min(1.45, s * 0.86) * groundScale;
+    ctx.save();
+    ctx.translate(f.x, floorY + 2);
+    ctx.scale(1, 0.28);
+    ctx.rotate(time * 4.8);
+    ctx.globalAlpha = opacity * groundScale * (0.52 + Math.sin(time * 18) * 0.12);
+    ctx.strokeStyle = f.style.spark;
+    ctx.lineWidth = 2.6;
+    ctx.setLineDash([14, 10]);
+    ctx.beginPath();
+    ctx.arc(0, 0, vortexR, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.rotate(-time * 8.4);
+    ctx.strokeStyle = '#ffffff';
+    ctx.lineWidth = 1.6;
+    ctx.setLineDash([8, 12]);
+    ctx.beginPath();
+    ctx.arc(0, 0, vortexR * 0.72, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.restore();
+  }
+
+  // Rising helical Ki energy ribbons wrapping smoothly around the fighter
+  if (opacity > 0.15 && bgMode !== 'transparent') {
+    const ribbonBoost = transition.pillarIntensity > 0 ? 1 + transition.pillarIntensity * 0.85 : 1;
+    const clampedS = Math.min(1.45, s);
+    ctx.save();
+    for (let rIdx = 0; rIdx < 2; rIdx++) {
+      const phaseOffset = rIdx * Math.PI;
+      ctx.strokeStyle = rIdx === 0 ? f.style.spark : '#ffffff';
+      ctx.lineWidth = (rIdx === 0 ? 2.6 : 1.5) * ribbonBoost;
+      ctx.lineCap = 'round';
+      ctx.globalAlpha = opacity * (rIdx === 0 ? 0.56 : 0.42) * Math.min(1.2, ribbonBoost);
+      ctx.beginPath();
+      const steps = 14;
+      for (let k = 0; k <= steps; k++) {
+        const t = k / steps;
+        const ry = f.y + 4 - t * (128 * clampedS * (transition.pillarIntensity > 0 ? 1.25 : 1));
+        const rx =
+          f.x +
+          Math.sin(t * 7.2 - time * 11 + phaseOffset) *
+            (28 * clampedS * (1 - t * 0.35));
+        if (k === 0) ctx.moveTo(rx, ry);
+        else ctx.lineTo(rx, ry);
+      }
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  if (auraImg && opacity > 0.02) {
+    const flickerX = 1 + Math.sin(time * 24 + f.bounce) * 0.05;
+    const flickerY = 1 + Math.cos(time * 29 + f.auraPhase) * 0.065;
+    const clampedS = Math.min(1.48, s);
+    const baseW = (f.style.key === 'solar' ? 150 : 140) * clampedS;
+    const baseH = 212 * clampedS;
 
     if (bgMode === 'normal') {
-      const haloR = 96 * clampedS;
+      const haloR = 102 * clampedS;
       const halo = ctx.createRadialGradient(f.x, f.y - 80, 10, f.x, f.y - 80, haloR);
-      halo.addColorStop(0, f.style.auraCore + '0.32)');
-      halo.addColorStop(0.45, f.style.auraMid + '0.18)');
+      halo.addColorStop(0, f.style.auraCore + `${(0.36 * opacity).toFixed(3)})`);
+      halo.addColorStop(0.45, f.style.auraMid + `${(0.2 * opacity).toFixed(3)})`);
       halo.addColorStop(1, f.style.auraOuter + '0)');
       ctx.fillStyle = halo;
       ctx.beginPath();
-      ctx.ellipse(f.x, f.y - 80, haloR * 0.78, haloR * 1.08, 0, 0, Math.PI * 2);
+      ctx.ellipse(f.x, f.y - 80, haloR * 0.78, haloR * 1.1, 0, 0, Math.PI * 2);
       ctx.fill();
     }
 
@@ -505,20 +680,49 @@ function drawOrganicKiAura(
       auraFilter !== 'none'
         ? getFilteredSprite(auraImg, `aura:${auraKey}`, auraFilter, 256)
         : auraImg;
-    ctx.globalAlpha = bgMode === 'chroma' ? 0.92 : 0.68;
+
+    ctx.save();
+    ctx.globalAlpha = (bgMode === 'chroma' ? 0.92 : 0.72) * opacity;
     ctx.translate(f.x, f.y + 16);
     ctx.scale(flickerX, flickerY);
     safeDrawImage(ctx, auraDraw, -baseW * 0.5, -baseH, baseW, baseH);
 
     // Secondary fast counter-pulsing inner flare
-    ctx.globalAlpha = bgMode === 'chroma' ? 0.45 : 0.26 + Math.sin(time * 32) * 0.08;
+    ctx.globalAlpha = (bgMode === 'chroma' ? 0.45 : 0.28 + Math.sin(time * 32) * 0.09) * opacity;
     ctx.scale(-0.84, 0.94);
     safeDrawImage(ctx, auraDraw, -baseW * 0.5, -baseH * 0.96, baseW, baseH);
+    ctx.restore();
+
+    // Dynamic rising procedural anime flame tongues & Ki wind wisps
+    if (bgMode !== 'transparent') {
+      ctx.save();
+      for (let i = 0; i < 4; i++) {
+        const sideSign = i % 2 === 0 ? -1 : 1;
+        const speed = 2.9 + i * 0.75;
+        const cycle = (time * speed + i * 0.31) % 1;
+        const xSpread = (16 + (i >> 1) * 14) * clampedS * sideSign;
+        const sway = Math.sin(time * 16 + i * 2.1) * 7;
+        const wx = f.x + xSpread + sway;
+        const wyBase = f.y - 12 - cycle * 95 * clampedS;
+        const wHeight = (36 + (i % 2) * 16) * (1 - cycle * 0.45) * clampedS;
+        const wWidth = (7 + (1 - cycle) * 5) * clampedS;
+        ctx.globalAlpha = opacity * Math.sin(cycle * Math.PI) * 0.62;
+        ctx.fillStyle = i % 2 === 0 ? f.style.spark : '#ffffff';
+        ctx.beginPath();
+        ctx.moveTo(wx, wyBase);
+        ctx.quadraticCurveTo(wx + wWidth * sideSign, wyBase - wHeight * 0.5, wx + sway * 0.4, wyBase - wHeight);
+        ctx.quadraticCurveTo(wx - wWidth * 0.55 * sideSign, wyBase - wHeight * 0.45, wx, wyBase);
+        ctx.fill();
+      }
+      ctx.restore();
+    }
+
     ctx.restore();
     return;
   }
 
   const haloR = 104 * s;
+  ctx.globalAlpha = opacity;
   const halo = ctx.createRadialGradient(f.x, f.y - 78, 8, f.x, f.y - 78, haloR);
   halo.addColorStop(0, f.style.auraCore + '0.52)');
   halo.addColorStop(1, f.style.auraOuter + '0)');
@@ -709,7 +913,7 @@ function drawFighter(ctx: CanvasRenderingContext2D, world: ArenaWorld, f: Fighte
     ctx.fill();
   }
 
-  drawOrganicKiAura(ctx, f, world.time, world.backgroundMode);
+  drawOrganicKiAura(ctx, f, world.time, world.floorY, world.backgroundMode);
 
   // Z-Vanish streak beam
   if (f.vanishFlash > 0) {
@@ -754,11 +958,17 @@ function drawFighter(ctx: CanvasRenderingContext2D, world: ArenaWorld, f: Fighte
 
   // Subtle rim-light aura silhouette glowing directly around the enraged Super fighter
   if (superMode && f.state !== 'ko') {
+    const auraTrans = computeKiAuraTransition({
+      enraged: superMode,
+      powerTimer: f.powerTimer,
+      transformFlash: f.transformFlash,
+      transformDuration: f.transformDuration,
+    });
     const rim = getTintedSprite(f.style.key, pose, f.style.spark, superMode);
-    if (rim) {
+    if (rim && auraTrans.auraOpacity > 0.02) {
       ctx.save();
       ctx.globalCompositeOperation = 'lighter';
-      ctx.globalAlpha = 0.42 + Math.sin(world.time * 24) * 0.1;
+      ctx.globalAlpha = (0.42 + Math.sin(world.time * 24) * 0.1) * auraTrans.auraOpacity;
       const pulse = 1.055;
       safeDrawImage(
         ctx,
@@ -824,6 +1034,52 @@ function drawFighter(ctx: CanvasRenderingContext2D, world: ArenaWorld, f: Fighte
       );
       ctx.restore();
     }
+  }
+
+  // Elemental Infusion Affliction indicator & glow
+  if (f.state !== 'ko' && f.elementalAffliction && f.elementalAffliction.timer > 0) {
+    const affCol = FIGHTER_STYLES[f.elementalAffliction.style].spark;
+    const affSil = getTintedSprite(f.style.key, pose, affCol, superMode);
+    if (affSil) {
+      ctx.save();
+      ctx.globalCompositeOperation = 'lighter';
+      ctx.globalAlpha = 0.32 + Math.sin(world.time * 22) * 0.12;
+      safeDrawImage(
+        ctx,
+        affSil,
+        -SPRITE_SIZE * 0.5,
+        -SPRITE_FOOT_OFFSET,
+        SPRITE_SIZE,
+        SPRITE_SIZE,
+      );
+      ctx.restore();
+    }
+
+    // Floating elemental diamond badge above head with timer arc
+    const badgeY = -SPRITE_FOOT_OFFSET - 14;
+    const pulse = 1 + Math.sin(world.time * 16) * 0.16;
+    ctx.save();
+    ctx.translate(0, badgeY);
+    ctx.scale(pulse, pulse);
+    ctx.fillStyle = affCol;
+    ctx.beginPath();
+    ctx.moveTo(0, -6);
+    ctx.lineTo(6, 0);
+    ctx.lineTo(0, 6);
+    ctx.lineTo(-6, 0);
+    ctx.closePath();
+    ctx.fill();
+    ctx.strokeStyle = '#ffffff';
+    ctx.lineWidth = 1.2;
+    ctx.stroke();
+
+    const ratio = Math.max(0, Math.min(1, f.elementalAffliction.timer / f.elementalAffliction.maxTimer));
+    ctx.beginPath();
+    ctx.arc(0, 0, 9, -Math.PI * 0.5, -Math.PI * 0.5 + Math.PI * 2 * ratio);
+    ctx.strokeStyle = affCol;
+    ctx.lineWidth = 1.5;
+    ctx.stroke();
+    ctx.restore();
   }
 
   ctx.restore();
@@ -1373,14 +1629,23 @@ export function renderArena(ctx: CanvasRenderingContext2D, world: ArenaWorld): v
   }
 
   for (const sr of world.shockRings) {
+    const p = Math.max(0, sr.life / sr.maxLife);
     ctx.save();
     ctx.globalCompositeOperation = 'lighter';
-    ctx.globalAlpha = Math.max(0, (sr.life / sr.maxLife) * 0.85);
+    ctx.globalAlpha = p * 0.88;
     ctx.strokeStyle = sr.color;
-    ctx.lineWidth = sr.lineWidth * (0.4 + (sr.life / sr.maxLife) * 0.6);
+    ctx.lineWidth = sr.lineWidth * (0.4 + p * 0.6);
     ctx.beginPath();
     ctx.ellipse(sr.x, sr.y, sr.rx, sr.ry, 0, 0, Math.PI * 2);
     ctx.stroke();
+    if (sr.innerColor) {
+      ctx.globalAlpha = p * 0.72;
+      ctx.strokeStyle = sr.innerColor;
+      ctx.lineWidth = Math.max(1.2, sr.lineWidth * 0.45 * p);
+      ctx.beginPath();
+      ctx.ellipse(sr.x, sr.y, sr.rx * 0.72, sr.ry * 0.72, 0, 0, Math.PI * 2);
+      ctx.stroke();
+    }
     ctx.restore();
   }
 
@@ -1585,7 +1850,27 @@ export function renderArena(ctx: CanvasRenderingContext2D, world: ArenaWorld): v
   for (const o of world.kiOrbs) {
     ctx.save();
     ctx.globalCompositeOperation = world.backgroundMode === 'normal' ? 'lighter' : 'source-over';
-    if (blastImg) {
+    if (o.element) {
+      const ang = Math.atan2(o.vy, o.vx);
+      const sz = Math.max(36, o.r * 3.4);
+      ctx.translate(o.x, o.y - 16);
+      ctx.rotate(ang);
+
+      const g = ctx.createRadialGradient(0, 0, 2, 0, 0, sz);
+      g.addColorStop(0, '#ffffff');
+      g.addColorStop(0.35, o.color);
+      g.addColorStop(0.7, `${o.color}66`);
+      g.addColorStop(1, 'rgba(0,0,0,0)');
+      ctx.fillStyle = g;
+      ctx.beginPath();
+      ctx.arc(0, 0, sz, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.fillStyle = '#ffffff';
+      ctx.beginPath();
+      ctx.ellipse(0, 0, sz * 0.65, sz * 0.32, 0, 0, Math.PI * 2);
+      ctx.fill();
+    } else if (blastImg) {
       const ang = Math.atan2(o.vy, o.vx);
       const sz = Math.max(46, o.r * 5.6);
       ctx.translate(o.x, o.y - 16);
@@ -1630,7 +1915,46 @@ export function renderArena(ctx: CanvasRenderingContext2D, world: ArenaWorld): v
     ctx.save();
     ctx.globalCompositeOperation = 'lighter';
     ctx.globalAlpha = p;
-    if (pt.streak) {
+    if (pt.kind === 'ember') {
+      const glowR = pt.r * (1.8 + Math.sin(world.time * 18 + (pt.swirlPhase || 0)) * 0.35);
+      const grad = ctx.createRadialGradient(pt.x, pt.y, 0.5, pt.x, pt.y, glowR);
+      grad.addColorStop(0, '#ffffff');
+      grad.addColorStop(0.42, pt.color);
+      grad.addColorStop(1, 'rgba(255, 255, 255, 0)');
+      ctx.fillStyle = grad;
+      ctx.beginPath();
+      ctx.arc(pt.x, pt.y, glowR, 0, Math.PI * 2);
+      ctx.fill();
+    } else if (pt.kind === 'shard') {
+      const len = pt.r * (0.9 + p * 0.8);
+      const wid = pt.r * 0.34;
+      ctx.translate(pt.x, pt.y);
+      ctx.rotate(pt.rot !== undefined ? pt.rot : Math.atan2(pt.vy, pt.vx));
+      ctx.fillStyle = pt.color;
+      ctx.beginPath();
+      ctx.moveTo(len, 0);
+      ctx.lineTo(0, wid);
+      ctx.lineTo(-len * 0.7, 0);
+      ctx.lineTo(0, -wid);
+      ctx.closePath();
+      ctx.fill();
+      ctx.fillStyle = '#ffffff';
+      ctx.beginPath();
+      ctx.arc(0, 0, Math.max(1, wid * 0.75), 0, Math.PI * 2);
+      ctx.fill();
+    } else if (pt.kind === 'inward') {
+      ctx.strokeStyle = pt.color;
+      ctx.lineWidth = pt.r * (0.6 + p * 0.5);
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      ctx.moveTo(pt.x, pt.y);
+      ctx.lineTo(pt.x - pt.vx * 0.036, pt.y - pt.vy * 0.036);
+      ctx.stroke();
+      ctx.fillStyle = '#ffffff';
+      ctx.beginPath();
+      ctx.arc(pt.x, pt.y, Math.max(1.1, pt.r * 0.55), 0, Math.PI * 2);
+      ctx.fill();
+    } else if (pt.streak) {
       ctx.strokeStyle = pt.color;
       ctx.lineWidth = pt.r;
       ctx.lineCap = 'round';

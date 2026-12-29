@@ -34,6 +34,10 @@ import {
   computeChampionBounty,
   computeDamage,
   computeHudSignature,
+  computeKiAuraTransition,
+  KI_FADE_TAIL_SEC,
+  KI_GATHER_DURATION_SEC,
+  KI_TRANSFORM_DURATION_SEC,
   computeOptimalDpr,
   computeRoundsUntilBoss,
   computeSpeechDelayMs,
@@ -1251,6 +1255,82 @@ test('Survival scaling, Auto-Pilot tournament trigger, and Survival/Tag chat com
     false,
   );
 });
+
+test('computeKiAuraTransition transitions smoothly across gather, erupt, settle, sustain, and fade-out phases', () => {
+  const idle = computeKiAuraTransition({
+    enraged: false,
+    powerTimer: 0,
+    transformFlash: 0,
+  });
+  assert.equal(idle.active, false);
+  assert.equal(idle.phase, 'idle');
+  assert.equal(idle.auraOpacity, 0);
+
+  const gatherStart = computeKiAuraTransition({
+    enraged: true,
+    powerTimer: 10.5,
+    transformFlash: KI_TRANSFORM_DURATION_SEC,
+  });
+  assert.equal(gatherStart.active, true);
+  assert.equal(gatherStart.phase, 'gather');
+  assert.ok(gatherStart.gatherIntensity > 0);
+  assert.equal(gatherStart.pillarIntensity, 0);
+  assert.ok(gatherStart.scaleBoost < 0.95);
+
+  const gatherLate = computeKiAuraTransition({
+    enraged: true,
+    powerTimer: 10.4,
+    transformFlash: KI_TRANSFORM_DURATION_SEC - KI_GATHER_DURATION_SEC * 0.8,
+  });
+  assert.equal(gatherLate.phase, 'gather');
+  assert.ok(gatherLate.auraOpacity > gatherStart.auraOpacity);
+
+  const erupt = computeKiAuraTransition({
+    enraged: true,
+    powerTimer: 10.2,
+    transformFlash: KI_TRANSFORM_DURATION_SEC - KI_GATHER_DURATION_SEC - 0.1,
+  });
+  assert.equal(erupt.phase, 'erupt');
+  assert.ok(erupt.pillarIntensity > 0.5);
+  assert.ok(erupt.scaleBoost > 1.2);
+  assert.ok(erupt.vignetteAlpha > 0.1);
+
+  const settle = computeKiAuraTransition({
+    enraged: true,
+    powerTimer: 9.8,
+    transformFlash: 0.12,
+  });
+  assert.equal(settle.phase, 'settle');
+  assert.ok(settle.pillarIntensity < erupt.pillarIntensity);
+  assert.ok(settle.scaleBoost < erupt.scaleBoost);
+
+  const sustain = computeKiAuraTransition({
+    enraged: true,
+    powerTimer: 5.0,
+    transformFlash: 0,
+  });
+  assert.equal(sustain.phase, 'sustain');
+  assert.equal(sustain.auraOpacity, 1);
+  assert.equal(sustain.scaleBoost, 1);
+
+  const fadeMid = computeKiAuraTransition({
+    enraged: true,
+    powerTimer: KI_FADE_TAIL_SEC * 0.5,
+    transformFlash: 0,
+  });
+  assert.equal(fadeMid.phase, 'fade');
+  assert.ok(fadeMid.auraOpacity > 0.4 && fadeMid.auraOpacity < 0.6);
+  assert.ok(fadeMid.scaleBoost < 1);
+
+  const fadeNearEnd = computeKiAuraTransition({
+    enraged: true,
+    powerTimer: 0.05,
+    transformFlash: 0,
+  });
+  assert.equal(fadeNearEnd.phase, 'fade');
+  assert.ok(fadeNearEnd.auraOpacity < 0.05);
+});
+
 
 
 

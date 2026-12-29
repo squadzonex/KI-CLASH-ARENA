@@ -759,6 +759,7 @@ export const DEFAULT_STUDIO_SETTINGS: StudioSettings = {
   likeGoalTarget: 100,
   giftGoalTarget: 200,
   showChatFeed: true,
+  showNewViewerGuide: true,
   bgmEnabled: true,
   announcerEnabled: true,
   autoBossRaid: true,
@@ -1287,7 +1288,9 @@ export function resolveGiftAction(
 
 export type ChatCommandAction =
   | { kind: 'vote'; side: FighterSide }
-  | { kind: 'join'; side: FighterSide | 'auto' }
+  | { kind: 'join'; side: FighterSide | 'auto'; element?: FighterStyleKey }
+  | { kind: 'challenge'; targetUser: string; element?: FighterStyleKey; side: FighterSide | 'auto' }
+  | { kind: 'element_spell'; style: FighterStyleKey; side: FighterSide | 'auto' }
   | { kind: 'attack'; side: FighterSide | 'auto' }
   | { kind: 'kiblast'; side: FighterSide | 'auto' }
   | { kind: 'rage'; side: FighterSide | 'auto' }
@@ -1422,23 +1425,42 @@ function parseActionOnly(
   if (/^(?:dorong|push|tekan|maju)\b/.test(text)) {
     return { kind: 'push', side: resolvedSide };
   }
-  if (/^(?:elemen|element|ganti|pilih|mode)\s+/.test(text)) {
+  // Grudge Challenge command: e.g. "tantang Freya", "lawan @Kairo", "challenge Zane petir", "duel Ruby es", "vs Freya"
+  const challengeMatch = text.match(/^(?:tantang|lawan|challenge|duel|vs)\s+@?([a-z0-9_.-]+)(?:\s+(.+))?$/i);
+  if (challengeMatch) {
+    const rawTarget = challengeMatch[1].trim();
+    const elemStr = challengeMatch[2] ? challengeMatch[2].trim() : '';
+    const style = elemStr ? parseElementFromChat(elemStr) : undefined;
+    return { kind: 'challenge', targetUser: rawTarget, element: style || undefined, side: resolvedSide };
+  }
+
+  // Explicit stance / permanent element switch
+  if (/^(?:mode|ganti|ubah|stance)\s+/.test(text)) {
     const style = parseElementFromChat(text);
     if (style) {
       return { kind: 'element', style, side: resolvedSide };
     }
   }
+  // Join queue with optional elemental preference (e.g. "ikut api", "join es", "antri 1 petir", "ikut")
   if (/^(?:join|ikut|antri|masuk|hadir|absen|main)\b/.test(text)) {
-    return { kind: 'join', side: resolvedSide };
+    const element = parseElementFromChat(text);
+    return { kind: 'join', side: resolvedSide, element: element || undefined };
   }
   if (/^(?:marah|ngamuk|rage|super|amuk|ssj|berubah|emosi|murka|aura)\b/.test(text)) {
     return { kind: 'rage', side: resolvedSide };
   }
-  if (/^(?:ult|ulti|ultimate|ultimat|ultimet|pamungkas|jurus|finisher|spesial|special|beam|kamehameha)\b/.test(text)) {
+  if (/^(?:ult|ulti|ultimate|ultimat|ultimet|pamungkas|jurus\s+pamungkas|finisher|spesial|special|beam|kamehameha)\b/.test(text)) {
     return { kind: 'ultimate', side: resolvedSide };
   }
   if (/^(?:serang|attack|atk|rush|hajar|gas|gaskeun|gasken|gaspol|gz|pukul|tinju|tendang|sikat|bantai|kombo|combo)\b/.test(text)) {
     return { kind: 'attack', side: resolvedSide };
+  }
+  // Explicit elemental spell command: e.g. "jurus api", "spell es", "tembak petir", "sihir angin"
+  if (/^(?:jurus|spell|tembak\s+elemen|sihir|cast)\s+/.test(text)) {
+    const style = parseElementFromChat(text);
+    if (style) {
+      return { kind: 'element_spell', style, side: resolvedSide };
+    }
   }
   if (/^(?:ki|kiblast|tembak|blast|laser|bola)\b/.test(text)) {
     return { kind: 'kiblast', side: resolvedSide };
@@ -1479,11 +1501,12 @@ function parseActionOnly(
   if (/^(?:arena\s+)?(?:kawah|volcano|gunung|vulkanik)\b/.test(text)) {
     return { kind: 'arena_vote', theme: 'volcano' };
   }
+  // Standalone element command: "api", "es", "petir", "angin", "void", "lava", "api 1", "es 2"
   const bareElement = text.match(/^([a-z]+)(?:\s+(?:1|2|p1|p 1|p2|p 2|satu|dua|kiri|kanan|left|right|merah|biru))?$/i);
   if (bareElement) {
     const style = parseElementFromChat(bareElement[1]);
     if (style) {
-      return { kind: 'element', style, side: resolvedSide };
+      return { kind: 'element_spell', style, side: resolvedSide };
     }
   }
   return null;
@@ -2028,6 +2051,8 @@ export function computeHudSignature(hud: HudSnapshot): string {
     lbSig,
     gifterSig,
     supporterSig,
+    hud.elementalReactionBanner ? `${hud.elementalReactionBanner.id}:${hud.elementalReactionBanner.name}` : '0',
+    hud.recentChallenge ? `${hud.recentChallenge.challenger}:${hud.recentChallenge.target}:${hud.recentChallenge.time}` : '0',
     notifsSig,
     chatSig,
   ].join('~');
@@ -2305,63 +2330,264 @@ export function computeSpeechDelayMs(wasSpeaking: boolean): number {
   return wasSpeaking ? 55 : 0;
 }
 
+export type ElementalReactionEffect =
+  | 'melt'
+  | 'swirl'
+  | 'superconduct'
+  | 'stun'
+  | 'freeze'
+  | 'siphon'
+  | 'vortex'
+  | 'overload';
+
 export interface ElementalReaction {
   id: string;
+  name: string;
   label: string;
   color: string;
+  secondaryColor?: string;
   damage: number;
   heal: number;
   rageDelta: number;
+  effect: ElementalReactionEffect;
+  description: string;
 }
+
+export interface ActiveElementalSpell {
+  style: FighterStyleKey;
+  name: string;
+  projectileName: string;
+  color: string;
+  damage: number;
+  rageGain: number;
+  description: string;
+}
+
+export const ELEMENTAL_SPELLS: Record<FighterStyleKey, ActiveElementalSpell> = {
+  solar: {
+    style: 'solar',
+    name: 'Bola Api Solar',
+    projectileName: 'Solar Flare',
+    color: '#f97316',
+    damage: 65,
+    rageGain: 12,
+    description: 'Menembakkan bola api panas membakar target.',
+  },
+  crimson: {
+    style: 'crimson',
+    name: 'Semburan Magma',
+    projectileName: 'Magma Eruption',
+    color: '#ef4444',
+    damage: 70,
+    rageGain: 14,
+    description: 'Menembakkan magma cair kental bertemperatur ekstrem.',
+  },
+  azure: {
+    style: 'azure',
+    name: 'Tombak Es Frost',
+    projectileName: 'Ice Lance',
+    color: '#38bdf8',
+    damage: 62,
+    rageGain: 12,
+    description: 'Menembakkan kristal tombak es yang membekukan gerak.',
+  },
+  amber: {
+    style: 'amber',
+    name: 'Kilat Petir Volt',
+    projectileName: 'Thunder Jolt',
+    color: '#eab308',
+    damage: 72,
+    rageGain: 15,
+    description: 'Menyambar target dengan tegangan tinggi berpeluang CRIT.',
+  },
+  emerald: {
+    style: 'emerald',
+    name: 'Bilah Angin Gale',
+    projectileName: 'Wind Blade',
+    color: '#10b981',
+    damage: 64,
+    rageGain: 13,
+    description: 'Menembakkan bilah sabit angin berkecepatan tinggi.',
+  },
+  violet: {
+    style: 'violet',
+    name: 'Retakan Void Singularity',
+    projectileName: 'Void Rift',
+    color: '#a855f7',
+    damage: 75,
+    rageGain: 16,
+    description: 'Membuka singularitas kehampaan penghisap energi.',
+  },
+};
 
 const ELEMENTAL_REACTIONS: Record<string, ElementalReaction> = {
   'azure+solar': {
     id: 'steam_burst',
+    name: 'Melt (Leleh Panas)',
     label: 'STEAM BURST!',
-    color: '#bae6fd',
-    damage: 95,
+    color: '#38bdf8',
+    secondaryColor: '#f97316',
+    damage: 125,
     heal: 0,
-    rageDelta: 22,
+    rageDelta: 24,
+    effect: 'melt',
+    description: 'Uap panas membongkar pertahanan (+15% dmg) & ledakan 125 DMG',
   },
   'emerald+solar': {
     id: 'inferno',
+    name: 'Badai Api (Swirl)',
     label: 'INFERNO!',
     color: '#fb923c',
-    damage: 120,
+    secondaryColor: '#facc15',
+    damage: 130,
     heal: 0,
     rageDelta: 26,
+    effect: 'swirl',
+    description: 'Pusaran angin kobarkan api 130 DMG & sebarkan bara panas',
   },
   'amber+azure': {
     id: 'superconduct',
+    name: 'Superconduct (Induksi Es)',
     label: 'SUPERCONDUCT!',
     color: '#38bdf8',
-    damage: 105,
+    secondaryColor: '#eab308',
+    damage: 120,
     heal: 0,
-    rageDelta: 20,
+    rageDelta: 22,
+    effect: 'superconduct',
+    description: 'Ledakan es konduktif kurangi kelincahan lawan & 120 DMG',
   },
   'azure+crimson': {
     id: 'thermal_shock',
+    name: 'Thermal Shock (Kejut Termal)',
     label: 'THERMAL SHOCK!',
     color: '#f43f5e',
-    damage: 115,
+    secondaryColor: '#38bdf8',
+    damage: 135,
     heal: 0,
-    rageDelta: 24,
+    rageDelta: 25,
+    effect: 'melt',
+    description: 'Benturan magma dan es picu kejut termal destruktif 135 DMG',
   },
   'amber+violet': {
     id: 'void_storm',
+    name: 'Badai Void (Overload)',
     label: 'VOID STORM!',
     color: '#c084fc',
-    damage: 125,
+    secondaryColor: '#eab308',
+    damage: 140,
     heal: 0,
     rageDelta: 28,
+    effect: 'overload',
+    description: 'Petir ungu kejut gravitasi dengan critical true damage 140 DMG',
   },
   'crimson+emerald': {
     id: 'fire_tornado',
+    name: 'Tornado Magma',
     label: 'FIRE TORNADO!',
     color: '#facc15',
-    damage: 110,
+    secondaryColor: '#ef4444',
+    damage: 130,
     heal: 25,
     rageDelta: 22,
+    effect: 'swirl',
+    description: 'Pusaran magma leleh hisap lawan & pulihkan 25 HP petarung',
+  },
+  'amber+emerald': {
+    id: 'thunderstorm',
+    name: 'Badai Petir',
+    label: 'THUNDERSTORM!',
+    color: '#eab308',
+    secondaryColor: '#10b981',
+    damage: 135,
+    heal: 0,
+    rageDelta: 25,
+    effect: 'stun',
+    description: 'Sengatan badai petir lumpuhkan lawan sesaat & 135 DMG',
+  },
+  'amber+solar': {
+    id: 'plasma_overload',
+    name: 'Ledakan Plasma',
+    label: 'PLASMA OVERLOAD!',
+    color: '#fbbf24',
+    secondaryColor: '#f97316',
+    damage: 140,
+    heal: 0,
+    rageDelta: 28,
+    effect: 'overload',
+    description: 'Reaksi api surya & petir picu gelombang kejut plasma 140 DMG',
+  },
+  'azure+emerald': {
+    id: 'blizzard_gale',
+    name: 'Badai Salju',
+    label: 'BLIZZARD GALE!',
+    color: '#67e8f9',
+    secondaryColor: '#10b981',
+    damage: 125,
+    heal: 0,
+    rageDelta: 20,
+    effect: 'freeze',
+    description: 'Hembusan angin kutub bekukan lawan sesaat & 125 DMG',
+  },
+  'azure+violet': {
+    id: 'abyssal_chill',
+    name: 'Beku Abisal',
+    label: 'ABYSSAL CHILL!',
+    color: '#a78bfa',
+    secondaryColor: '#38bdf8',
+    damage: 130,
+    heal: 45,
+    rageDelta: 24,
+    effect: 'siphon',
+    description: 'Es hampa serap 45 HP lawan untuk caster & 130 DMG',
+  },
+  'crimson+violet': {
+    id: 'void_fissure',
+    name: 'Retakan Magma Void',
+    label: 'VOID FISSURE!',
+    color: '#e11d48',
+    secondaryColor: '#a855f7',
+    damage: 145,
+    heal: 0,
+    rageDelta: 30,
+    effect: 'vortex',
+    description: 'Pusaran gravitasi magma hisap musuh ke titik retakan 145 DMG',
+  },
+  'emerald+violet': {
+    id: 'void_cyclone',
+    name: 'Vortex Kehampaan',
+    label: 'VOID CYCLONE!',
+    color: '#c084fc',
+    secondaryColor: '#10b981',
+    damage: 135,
+    heal: 0,
+    rageDelta: 22,
+    effect: 'vortex',
+    description: 'Topan hampa angkat musuh ke udara & hisap +22 Rage',
+  },
+  'amber+crimson': {
+    id: 'magma_surge',
+    name: 'Semburan Magma Petir',
+    label: 'MAGMA SURGE!',
+    color: '#f97316',
+    secondaryColor: '#ef4444',
+    damage: 135,
+    heal: 0,
+    rageDelta: 26,
+    effect: 'overload',
+    description: 'Semburan petir vulkanik hantam lawan dengan daya kejut 135 DMG',
+  },
+  'solar+violet': {
+    id: 'eclipse_singularity',
+    name: 'Singularitas Surya',
+    label: 'ECLIPSE SINGULARITY!',
+    color: '#f59e0b',
+    secondaryColor: '#a855f7',
+    damage: 150,
+    heal: 0,
+    rageDelta: 32,
+    effect: 'vortex',
+    description: 'Singularitas gerhana hisap arena dengan daya hancur dahsyat 150 DMG',
   },
 };
 
@@ -2737,6 +2963,119 @@ export function shouldTriggerAutoPilotTournament(input: {
   const neededInQueue = Math.max(2, input.targetSize - 2);
   return input.realJoinedCount >= 2 && input.queueLength >= neededInQueue;
 }
+
+export type KiAuraTransitionPhase =
+  | 'idle'
+  | 'gather'
+  | 'erupt'
+  | 'settle'
+  | 'sustain'
+  | 'fade';
+
+export interface KiAuraTransitionState {
+  active: boolean;
+  phase: KiAuraTransitionPhase;
+  gatherIntensity: number;
+  gatherProgress: number;
+  pillarIntensity: number;
+  auraOpacity: number;
+  scaleBoost: number;
+  vignetteAlpha: number;
+}
+
+export const KI_TRANSFORM_DURATION_SEC = 0.96;
+export const KI_GATHER_DURATION_SEC = 0.24;
+export const KI_FADE_TAIL_SEC = 1.2;
+
+export function computeKiAuraTransition(input: {
+  enraged: boolean;
+  powerTimer: number;
+  transformFlash: number;
+  transformDuration?: number;
+}): KiAuraTransitionState {
+  const { enraged, powerTimer, transformFlash } = input;
+  if (!enraged && transformFlash <= 0) {
+    return {
+      active: false,
+      phase: 'idle',
+      gatherIntensity: 0,
+      gatherProgress: 0,
+      pillarIntensity: 0,
+      auraOpacity: 0,
+      scaleBoost: 1,
+      vignetteAlpha: 0,
+    };
+  }
+
+  const totalDur = Math.max(0.4, input.transformDuration || KI_TRANSFORM_DURATION_SEC);
+  const eruptStartFlash = Math.max(0.25, totalDur - KI_GATHER_DURATION_SEC);
+
+  if (transformFlash > eruptStartFlash) {
+    const gatherProgress = Math.max(
+      0,
+      Math.min(1, (totalDur - transformFlash) / Math.max(0.05, totalDur - eruptStartFlash)),
+    );
+    const gatherIntensity = Math.sin(Math.min(1, gatherProgress * 0.92 + 0.08) * Math.PI * 0.78);
+    return {
+      active: true,
+      phase: 'gather',
+      gatherIntensity,
+      gatherProgress,
+      pillarIntensity: 0,
+      auraOpacity: 0.22 + 0.56 * gatherProgress,
+      scaleBoost: 0.7 + 0.24 * gatherProgress,
+      vignetteAlpha: 0.34 * gatherProgress,
+    };
+  }
+
+  if (transformFlash > 0) {
+    const eruptT = Math.max(0, Math.min(1, 1 - transformFlash / eruptStartFlash));
+    const phase: KiAuraTransitionPhase = eruptT < 0.52 ? 'erupt' : 'settle';
+    const rampUp = Math.min(1, eruptT / 0.12);
+    const decay = Math.pow(Math.max(0, 1 - eruptT), 1.45);
+    const pillarIntensity = rampUp * decay;
+    const auraOpacity = Math.min(1, 0.78 + eruptT * 1.4);
+    const scaleBoost = 1 + 0.48 * Math.pow(1 - eruptT, 2.1);
+    const vignetteAlpha = 0.38 * Math.pow(1 - eruptT, 1.55);
+    return {
+      active: true,
+      phase,
+      gatherIntensity: 0,
+      gatherProgress: 1,
+      pillarIntensity,
+      auraOpacity,
+      scaleBoost,
+      vignetteAlpha,
+    };
+  }
+
+  if (powerTimer > 0 && powerTimer < KI_FADE_TAIL_SEC) {
+    const t = Math.max(0, Math.min(1, powerTimer / KI_FADE_TAIL_SEC));
+    const smooth = t * t * (3 - 2 * t);
+    return {
+      active: true,
+      phase: 'fade',
+      gatherIntensity: 0,
+      gatherProgress: 1,
+      pillarIntensity: 0,
+      auraOpacity: smooth,
+      scaleBoost: 0.78 + 0.22 * smooth,
+      vignetteAlpha: 0,
+    };
+  }
+
+  return {
+    active: true,
+    phase: 'sustain',
+    gatherIntensity: 0,
+    gatherProgress: 1,
+    pillarIntensity: 0,
+    auraOpacity: 1,
+    scaleBoost: 1,
+    vignetteAlpha: 0,
+  };
+}
+
 
 
 

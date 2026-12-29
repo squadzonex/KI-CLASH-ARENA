@@ -64,6 +64,54 @@ body.live-mode {
   animation: notifSlide 2.6s cubic-bezier(0.16, 1, 0.3, 1) forwards;
 }
 
+@keyframes cutinSlam {
+  0% {
+    opacity: 0;
+    transform: translateX(-28px) scaleY(0.25);
+  }
+  12% {
+    opacity: 1;
+    transform: translateX(0) scaleY(1.06);
+  }
+  20% {
+    transform: translateX(0) scaleY(1);
+  }
+  84% {
+    opacity: 1;
+    transform: translateX(0) scaleY(1);
+  }
+  100% {
+    opacity: 0;
+    transform: translateX(24px) scaleY(0.45);
+  }
+}
+
+@keyframes cutinSheen {
+  0% {
+    opacity: 0;
+    transform: translateX(-140%) skewX(-24deg);
+  }
+  18% {
+    opacity: 0.72;
+  }
+  58% {
+    opacity: 0.4;
+    transform: translateX(220%) skewX(-24deg);
+  }
+  100% {
+    opacity: 0;
+    transform: translateX(240%) skewX(-24deg);
+  }
+}
+
+.animate-cutin {
+  animation: cutinSlam 1.55s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+.animate-cutin-sheen {
+  animation: cutinSheen 1.15s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
 /* Subtle scroll styling for control drawer */
 .drawer-scroll {
   overscroll-behavior: contain;
@@ -82,7 +130,10 @@ body.live-mode {
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .animate-notif {
+  .animate-notif,
+  .animate-cutin,
+  .animate-cutin-sheen {
     animation-duration: 0.01ms;
   }
 }
+

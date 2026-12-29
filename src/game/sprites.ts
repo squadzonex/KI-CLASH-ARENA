@@ -216,17 +216,29 @@ const superFighterSprites = createEmptySpriteMap();
 const vfxSprites: Partial<Record<VfxSpriteKey, HTMLImageElement>> = {};
 const bossPoseImages: Partial<Record<BossPoseKey, HTMLImageElement>> = {};
 
-// Boot-preload ONLY the minimal default opening set (~13 files) to keep initial HTTP burst tiny
+// Boot-preload ONLY the 3 core opening sprites immediately so window.load isn't stalled
 arenaBgImages.canyon = registerSprite(ARENA_BG_FILES.canyon, 0);
-vfxSprites.fx_impact_burst = registerSprite('fx_impact_burst.webp', 1);
-vfxSprites.fx_kiblast = registerSprite('fx_kiblast.webp', 2);
+fighterSprites.solar.idle = registerSprite('solar_idle.webp', 0);
+fighterSprites.emerald.idle = registerSprite('emerald_idle.webp', 0);
 
-for (const style of ['solar', 'emerald'] as const) {
-  fighterSprites[style].idle = registerSprite(`${style}_idle.webp`, 0);
-  superFighterSprites[style].idle = registerSprite(`${style}_super_idle.webp`, 2);
-  for (const pose of ['walk', 'attack', 'kick', 'hurt'] as const) {
-    fighterSprites[style][pose] = registerSprite(`${style}_${pose}.webp`, 1);
+function queueSecondaryOpeningSprites(): void {
+  if (!vfxSprites.fx_impact_burst) {
+    vfxSprites.fx_impact_burst = registerSprite('fx_impact_burst.webp', 1);
   }
+  if (!vfxSprites.fx_kiblast) {
+    vfxSprites.fx_kiblast = registerSprite('fx_kiblast.webp', 2);
+  }
+  for (const style of ['solar', 'emerald'] as const) {
+    if (!superFighterSprites[style].idle) {
+      superFighterSprites[style].idle = registerSprite(`${style}_super_idle.webp`, 2);
+    }
+    for (const pose of ['walk', 'attack', 'kick', 'hurt'] as const) {
+      if (!fighterSprites[style][pose]) {
+        fighterSprites[style][pose] = registerSprite(`${style}_${pose}.webp`, 1);
+      }
+    }
+  }
+  startNextLoads();
 }
 
 const IDLE_WARM_FILES: string[] = [
@@ -272,6 +284,10 @@ function scheduleIdlePreload(): void {
 }
 
 startNextLoads();
+
+if (typeof window !== 'undefined') {
+  window.setTimeout(queueSecondaryOpeningSprites, 180);
+}
 
 const IS_MOBILE_VIEWPORT =
   typeof window !== 'undefined' &&

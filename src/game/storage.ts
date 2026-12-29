@@ -109,6 +109,10 @@ export function loadStudioSettings(): StudioSettings {
         typeof parsed.showChatFeed === 'boolean'
           ? parsed.showChatFeed
           : DEFAULT_STUDIO_SETTINGS.showChatFeed,
+      showNewViewerGuide:
+        typeof parsed.showNewViewerGuide === 'boolean'
+          ? parsed.showNewViewerGuide
+          : (DEFAULT_STUDIO_SETTINGS.showNewViewerGuide ?? true),
       bgmEnabled:
         typeof parsed.bgmEnabled === 'boolean'
           ? parsed.bgmEnabled

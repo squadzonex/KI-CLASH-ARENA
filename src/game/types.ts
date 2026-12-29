@@ -178,6 +178,7 @@ export interface StudioSettings {
   likeGoalTarget: number;
   giftGoalTarget: number;
   showChatFeed: boolean;
+  showNewViewerGuide?: boolean;
   bgmEnabled: boolean;
   announcerEnabled: boolean;
   autoBossRaid: boolean;
@@ -345,6 +346,14 @@ export interface Fighter {
   rage: number;
   powerTimer: number;
   transformFlash: number;
+  transformDuration?: number;
+  powerBurstPending?: boolean;
+  elementalAffliction?: {
+    style: FighterStyleKey;
+    timer: number;
+    maxTimer: number;
+    sourceUser?: string;
+  } | null;
   comboCount: number;
   comboTimer: number;
   auraScale: number;
@@ -428,6 +437,9 @@ export interface KiOrb {
   r: number;
   deflected: boolean;
   trail: RibbonNode[];
+  element?: FighterStyleKey;
+  spellName?: string;
+  casterUser?: string;
 }
 
 export interface Spark {
@@ -440,6 +452,16 @@ export interface Spark {
   life: number;
   maxLife: number;
   streak: boolean;
+  kind?: 'spark' | 'ember' | 'inward' | 'shard';
+  gravity?: number;
+  swirlFreq?: number;
+  swirlAmp?: number;
+  swirlPhase?: number;
+  drag?: number;
+  targetX?: number;
+  targetY?: number;
+  rot?: number;
+  vRot?: number;
 }
 
 export interface DustCloud {
@@ -457,6 +479,7 @@ export interface ShockRing {
   x: number;
   y: number;
   color: string;
+  innerColor?: string;
   rx: number;
   ry: number;
   maxRx: number;
@@ -881,6 +904,21 @@ export interface HudSnapshot {
   roundRecap: RoundRecapInfo | null;
   bossRaid: BossRaidHudInfo | null;
   winnerText: string | null;
+  queueStyles?: Record<string, FighterStyleKey>;
+  recentChallenge?: {
+    challenger: string;
+    target: string;
+    element?: FighterStyleKey;
+    time: number;
+  } | null;
+  elementalReactionBanner?: {
+    id: number;
+    name: string;
+    label: string;
+    color: string;
+    desc: string;
+    user?: string;
+  } | null;
 }
 
 export type IncomingEvent =

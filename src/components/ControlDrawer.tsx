@@ -45,6 +45,7 @@ import {
   MatchMode,
   StudioSettings,
   TournamentSize,
+  FighterStyleKey,
 } from '../game/types';
 import { PWAInstallButton } from './PWAInstallButton';
 
@@ -103,6 +104,8 @@ interface ControlDrawerProps {
   onStopTournament?: () => void;
   onSetMatchMode?: (mode: MatchMode) => void;
   onTriggerTagSwap?: (side: FighterSide) => void;
+  onTriggerElementalSpell?: (side: FighterSide, style: FighterStyleKey) => void;
+  onChallengeViewer?: (challenger: string, target: string, element?: FighterStyleKey) => void;
   onToggleLiveMode: () => void;
   onReset: () => void;
 }
@@ -153,6 +156,8 @@ export function ControlDrawer({
   onStopTournament,
   onSetMatchMode,
   onTriggerTagSwap,
+  onTriggerElementalSpell,
+  onChallengeViewer,
   onToggleLiveMode,
   onReset,
 }: ControlDrawerProps) {
@@ -813,6 +818,75 @@ export function ControlDrawer({
               <Sparkles className="h-3.5 w-3.5" />
               Jatuhkan Orb Bonus (Senzu / Rage)
             </button>
+
+            {/* Quick Elemental Spells & Reactions */}
+            <div className="flex flex-col gap-1 pt-0.5">
+              <span className="text-[9.5px] font-bold text-amber-200">
+                Jurus Elemen &amp; Kombo Reaksi Chat
+              </span>
+              <div className="grid grid-cols-3 gap-1">
+                <button
+                  type="button"
+                  onClick={() => {
+                    onTriggerElementalSpell?.('p1', 'solar');
+                    onClose();
+                  }}
+                  className="cursor-pointer rounded-lg border border-orange-500/50 bg-orange-950/60 px-1 py-1.5 text-[9px] font-extrabold text-orange-200 transition hover:bg-orange-900 active:scale-95"
+                >
+                  Bola Api P1
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    onTriggerElementalSpell?.('p2', 'azure');
+                    onClose();
+                  }}
+                  className="cursor-pointer rounded-lg border border-sky-500/50 bg-sky-950/60 px-1 py-1.5 text-[9px] font-extrabold text-sky-200 transition hover:bg-sky-900 active:scale-95"
+                >
+                  Tombak Es P2
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    onTriggerElementalSpell?.('p1', 'amber');
+                    onClose();
+                  }}
+                  className="cursor-pointer rounded-lg border border-yellow-500/50 bg-yellow-950/60 px-1 py-1.5 text-[9px] font-extrabold text-yellow-200 transition hover:bg-yellow-900 active:scale-95"
+                >
+                  Kilat Petir P1
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    onTriggerElementalSpell?.('p2', 'emerald');
+                    onClose();
+                  }}
+                  className="cursor-pointer rounded-lg border border-emerald-500/50 bg-emerald-950/60 px-1 py-1.5 text-[9px] font-extrabold text-emerald-200 transition hover:bg-emerald-900 active:scale-95"
+                >
+                  Bilah Angin P2
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    onTriggerElementalSpell?.('p1', 'violet');
+                    onClose();
+                  }}
+                  className="cursor-pointer rounded-lg border border-purple-500/50 bg-purple-950/60 px-1 py-1.5 text-[9px] font-extrabold text-purple-200 transition hover:bg-purple-900 active:scale-95"
+                >
+                  Retakan Void P1
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    onChallengeViewer?.('Penonton', hud.p1Name, 'amber');
+                    onClose();
+                  }}
+                  className="cursor-pointer rounded-lg border border-amber-400/70 bg-amber-950/70 px-1 py-1.5 text-[9px] font-extrabold text-amber-300 transition hover:bg-amber-900 active:scale-95"
+                >
+                  Tantang P1
+                </button>
+              </div>
+            </div>
 
             <div className="flex flex-col gap-1 pt-0.5">
               <span className="text-[9.5px] font-bold text-amber-200">
@@ -1596,6 +1670,26 @@ export function ControlDrawer({
                 }`}
               >
                 {settings.showChatFeed ? 'AKTIF' : 'MATI'}
+              </button>
+            </div>
+            <div className="flex items-center justify-between gap-2 pt-0.5">
+              <span className="text-[10px] font-bold text-slate-300">
+                Banner Panduan Penonton Baru
+              </span>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={settings.showNewViewerGuide !== false}
+                onClick={() =>
+                  onUpdateSettings({ showNewViewerGuide: settings.showNewViewerGuide === false })
+                }
+                className={`cursor-pointer rounded-md border px-2 py-0.5 text-[9.5px] font-black transition ${
+                  settings.showNewViewerGuide !== false
+                    ? 'border-emerald-300 bg-emerald-400 text-emerald-950'
+                    : 'border-slate-600 bg-slate-800 text-slate-300'
+                }`}
+              >
+                {settings.showNewViewerGuide !== false ? 'AKTIF' : 'MATI'}
               </button>
             </div>
             <div className="flex items-center justify-between gap-2 pt-0.5">

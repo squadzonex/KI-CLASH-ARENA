@@ -4,12 +4,16 @@ import App from './App.tsx';
 import {ErrorBoundary} from './components/ErrorBoundary.tsx';
 import './index.css';
 
-if (typeof window !== 'undefined' && 'serviceWorker' in navigator) {
-  registerSW({
-    immediate: true,
-    onRegisterError(err) {
-      console.warn('Service worker registration skipped:', err);
-    },
+if (import.meta.env.PROD && typeof window !== 'undefined' && 'serviceWorker' in navigator) {
+  window.addEventListener('load', () => {
+    window.setTimeout(() => {
+      registerSW({
+        immediate: true,
+        onRegisterError(err) {
+          console.warn('Service worker registration skipped:', err);
+        },
+      });
+    }, 1200);
   });
 }
 

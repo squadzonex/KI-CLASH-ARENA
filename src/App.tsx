@@ -3,14 +3,17 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { useCallback, useEffect, useRef, useState } from 'react';
-import { Crown, Flame, Heart, MessageSquare, Settings, Sparkles, Swords, Trophy, Volume2, VolumeX } from 'lucide-react';
-import {
-  ControlDrawer,
+import { Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react';
+import { ChevronDown, ChevronUp, Crown, Flame, Heart, MessageSquare, Settings, Sparkles, Swords, Trophy, Volume2, VolumeX, X, Zap } from 'lucide-react';
+import type {
   TikTokConnectionState,
   WsConnectionState,
 } from './components/ControlDrawer';
 import { PWAInstallButton } from './components/PWAInstallButton';
+
+const ControlDrawer = lazy(() =>
+  import('./components/ControlDrawer').then((m) => ({ default: m.ControlDrawer })),
+);
 import { KiClashEngine } from './game/engine';
 import {
   ALL_ARENA_THEMES,
@@ -33,6 +36,41 @@ function getDefaultWsUrl(): string {
   const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
   return `${proto}//${window.location.host}/ws`;
 }
+
+const GUIDE_SLIDES = [
+  {
+    id: 'join_challenge',
+    badge: 'IKUT & TANTANG',
+    badgeColor: '#38bdf8',
+    title: 'Masuk Arena & Tantang Lawan',
+    desc: "Ketik 'ikut [api/es/petir]' untuk gabung antrean dengan elemen pilihan · 'tantang @nama' untuk duel langsung!",
+    tags: ['ikut', 'ikut api', 'ikut petir', 'tantang Freya'],
+  },
+  {
+    id: 'spells_reactions',
+    badge: 'KOMBO ELEMEN',
+    badgeColor: '#f97316',
+    title: 'Jurus Elemen & Kombo Reaksi',
+    desc: "Ketik 'api', 'es', 'petir', 'angin', 'void'! Api + Es = LELEH, Angin + Petir = BADAI!",
+    tags: ['api', 'es', 'petir', 'angin', 'void'],
+  },
+  {
+    id: 'controls',
+    badge: 'KONTROL DUEL',
+    badgeColor: '#facc15',
+    title: 'Bantu Petarung di Arena',
+    desc: "Vote/dorong: '1' / '2' · Serang cepat: 'gas' · Pulihkan HP: 'heal' · Assist: 'bantu' · Pamungkas: 'ult'!",
+    tags: ['1', '2', 'gas', 'heal', 'bantu', 'ult'],
+  },
+  {
+    id: 'boss_events',
+    badge: 'EVENT & RAID',
+    badgeColor: '#f43f5e',
+    title: 'Panggil Boss & Badai Arena',
+    desc: "Panggil Boss Raid: 'boss' · Badai batu: 'meteor' · Tap like layar untuk pemicu kombo Like Goal!",
+    tags: ['boss', 'meteor', 'tap like'],
+  },
+];
 
 function loadSavedTiktokHandle(): string {
   try {
@@ -137,6 +175,19 @@ export default function App() {
     viewerCount: 0,
     error: null,
   });
+
+  const [guideSlide, setGuideSlide] = useState(0);
+  const [guideMinimized, setGuideMinimized] = useState(false);
+  const [guideDismissed, setGuideDismissed] = useState(false);
+  const [guidePaused, setGuidePaused] = useState(false);
+
+  useEffect(() => {
+    if (guidePaused || guideDismissed || settings.showNewViewerGuide === false) return;
+    const interval = window.setInterval(() => {
+      setGuideSlide((prev) => (prev + 1) % GUIDE_SLIDES.length);
+    }, 8500);
+    return () => window.clearInterval(interval);
+  }, [guidePaused, guideDismissed, settings.showNewViewerGuide]);
 
   const clearWsReconnect = useCallback(() => {
     if (wsReconnectTimerRef.current !== null) {
@@ -779,16 +830,23 @@ export default function App() {
                 UP NEXT
               </span>
               <div className="flex flex-1 items-center gap-1 overflow-hidden">
-                {hud.queue.slice(0, 7).map((name, idx) => (
-                  <div
-                    key={`${name}-${idx}`}
-                    title={name}
-                    style={{ backgroundColor: colorForName(name) }}
-                    className="flex h-[22px] w-[22px] shrink-0 items-center justify-center rounded-full border-2 border-white/90 text-[9px] font-black text-white"
-                  >
-                    {name.charAt(0).toUpperCase()}
-                  </div>
-                ))}
+                {hud.queue.slice(0, 7).map((name, idx) => {
+                  const qStyle = hud.queueStyles?.[name.toLowerCase()];
+                  const ringCol = qStyle ? FIGHTER_STYLES[qStyle].spark : '#ffffff';
+                  return (
+                    <div
+                      key={`${name}-${idx}`}
+                      title={`${name}${qStyle ? ` (${STYLE_DISPLAY_NAMES[qStyle]})` : ''}`}
+                      style={{
+                        backgroundColor: colorForName(name),
+                        borderColor: ringCol,
+                      }}
+                      className="flex h-[22px] w-[22px] shrink-0 items-center justify-center rounded-full border-2 text-[9px] font-black text-white"
+                    >
+                      {name.charAt(0).toUpperCase()}
+                    </div>
+                  );
+                })}
               </div>
               <span
                 data-testid="upnext-count"
@@ -1136,6 +1194,194 @@ export default function App() {
             </div>
           )}
 
+        {/* Banner Panduan Perintah Chat Otomatis untuk Penonton Baru */}
+        {settings.showNewViewerGuide !== false &&
+          !guideDismissed &&
+          !liveMode &&
+          !hud.beamActive &&
+          !hud.ultimateActive && (
+            <aside
+              aria-label="Panduan Perintah Chat"
+              data-testid="new-viewer-guide-banner"
+              onMouseEnter={() => setGuidePaused(true)}
+              onMouseLeave={() => setGuidePaused(false)}
+              onTouchStart={() => setGuidePaused(true)}
+              onTouchEnd={() => setGuidePaused(false)}
+              className="pointer-events-auto absolute top-[86px] right-2.5 left-2.5 z-25 mx-auto flex max-w-[390px] flex-col overflow-hidden rounded-xl border border-amber-400/40 bg-[#09111a]/95 shadow-xl backdrop-blur-sm transition-all"
+            >
+              {/* Header with slide indicators & minimize/close controls */}
+              <div className="flex items-center justify-between border-b border-white/10 px-2.5 py-1 text-[8px] font-black">
+                <div className="flex items-center gap-1.5">
+                  <span className="relative flex h-2 w-2">
+                    <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-amber-400 opacity-75" />
+                    <span className="relative inline-flex h-2 w-2 rounded-full bg-amber-500" />
+                  </span>
+                  <span
+                    style={{ color: GUIDE_SLIDES[guideSlide].badgeColor }}
+                    className="tracking-wider uppercase"
+                  >
+                    PANDUAN CHAT · {GUIDE_SLIDES[guideSlide].badge}
+                  </span>
+                </div>
+
+                <div className="flex items-center gap-1">
+                  {/* Clickable slide dots */}
+                  <div className="mr-1 flex items-center gap-0.5">
+                    {GUIDE_SLIDES.map((s, idx) => (
+                      <button
+                        key={s.id}
+                        type="button"
+                        aria-label={`Slide ${idx + 1}`}
+                        onClick={() => setGuideSlide(idx)}
+                        className={`h-1.5 cursor-pointer rounded-full transition-all ${
+                          guideSlide === idx
+                            ? 'w-3.5 bg-amber-400'
+                            : 'w-1.5 bg-slate-600 hover:bg-slate-400'
+                        }`}
+                      />
+                    ))}
+                  </div>
+                  <button
+                    type="button"
+                    title={guideMinimized ? 'Perluas panduan' : 'Kecilkan panduan'}
+                    onClick={() => setGuideMinimized((prev) => !prev)}
+                    className="cursor-pointer rounded p-0.5 text-slate-400 hover:bg-white/10 hover:text-white"
+                  >
+                    {guideMinimized ? (
+                      <ChevronDown className="h-3 w-3" />
+                    ) : (
+                      <ChevronUp className="h-3 w-3" />
+                    )}
+                  </button>
+                  <button
+                    type="button"
+                    title="Tutup panduan sementara"
+                    onClick={() => setGuideDismissed(true)}
+                    className="cursor-pointer rounded p-0.5 text-slate-400 hover:bg-white/10 hover:text-rose-400"
+                  >
+                    <X className="h-3 w-3" />
+                  </button>
+                </div>
+              </div>
+
+              {/* Body */}
+              {!guideMinimized ? (
+                <div className="flex flex-col gap-1 p-2">
+                  <div className="flex items-center justify-between gap-1">
+                    <span className="text-[10.5px] font-black text-white">
+                      {GUIDE_SLIDES[guideSlide].title}
+                    </span>
+                    <span className="tabular-nums text-[7px] text-slate-400">
+                      {guideSlide + 1}/{GUIDE_SLIDES.length}
+                    </span>
+                  </div>
+                  <p className="text-[8.5px] leading-tight font-semibold text-slate-200">
+                    {GUIDE_SLIDES[guideSlide].desc}
+                  </p>
+                  <div className="mt-0.5 flex flex-wrap gap-1">
+                    {GUIDE_SLIDES[guideSlide].tags.map((tag) => (
+                      <button
+                        key={tag}
+                        type="button"
+                        onClick={() => engineRef.current?.simulateChat('Host', tag)}
+                        className="cursor-pointer rounded border border-white/15 bg-white/10 px-1.5 py-0.5 text-[8px] font-black text-amber-200 transition hover:border-amber-300 hover:bg-amber-400/20"
+                      >
+                        {tag}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              ) : (
+                <div className="flex items-center justify-between px-2.5 py-1 text-[8.5px] font-bold text-slate-200">
+                  <span className="truncate">{GUIDE_SLIDES[guideSlide].desc}</span>
+                </div>
+              )}
+
+              {/* Progress bar */}
+              {!guidePaused && !guideMinimized && (
+                <div className="h-0.5 w-full bg-slate-800">
+                  <div
+                    key={guideSlide}
+                    className="h-full bg-gradient-to-r from-amber-400 to-orange-400"
+                    style={{ animationDuration: '8.5s' }}
+                  />
+                </div>
+              )}
+            </aside>
+          )}
+
+        {/* Grudge Match Challenge Alert Banner */}
+        {hud.recentChallenge && !hud.bossRaid?.active && !hud.beamActive && (
+          <div
+            role="status"
+            aria-live="polite"
+            data-testid="recent-challenge-banner"
+            className="pointer-events-none absolute top-[16%] right-3 left-3 z-25 flex justify-center"
+          >
+            <div className="animate-notif flex max-w-[340px] items-center gap-2 rounded-xl border-2 border-amber-400/90 bg-[#09111a]/96 px-3 py-1.5 shadow-xl">
+              <Swords className="h-4 w-4 shrink-0 text-amber-300" />
+              <div className="min-w-0 flex-1">
+                <div className="text-[7.5px] font-black tracking-wider text-amber-300">
+                  TANTANGAN CHAT RESMI DITERIMA!
+                </div>
+                <div className="truncate text-[11px] font-black text-white">
+                  <span className="text-amber-200">{hud.recentChallenge.challenger}</span> vs{' '}
+                  <span className="text-sky-200">{hud.recentChallenge.target}</span>
+                  {hud.recentChallenge.element && (
+                    <span
+                      style={{ color: FIGHTER_STYLES[hud.recentChallenge.element].spark }}
+                      className="ml-1 text-[8px] uppercase"
+                    >
+                      ({STYLE_DISPLAY_NAMES[hud.recentChallenge.element]})
+                    </span>
+                  )}
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* Cinematic Elemental Reaction Cut-In Banner */}
+        {hud.elementalReactionBanner && !hud.beamActive && !hud.ultimateActive && (
+          <div
+            role="status"
+            aria-live="assertive"
+            data-testid="elemental-reaction-banner"
+            className="pointer-events-none absolute top-[27%] right-2 left-2 z-25 flex justify-center"
+          >
+            <div
+              style={{
+                borderColor: hud.elementalReactionBanner.color,
+                boxShadow: `0 8px 30px ${hud.elementalReactionBanner.color}55`,
+              }}
+              className="animate-cutin flex max-w-[360px] flex-col items-center rounded-2xl border-2 bg-[#070e1a]/95 px-3 py-2 text-center"
+            >
+              <div className="flex items-center gap-1.5 text-[8px] font-black tracking-widest uppercase">
+                <span style={{ color: hud.elementalReactionBanner.color }}>
+                  KOMBO REAKSI ELEMEN!
+                </span>
+                {hud.elementalReactionBanner.user && (
+                  <span className="rounded bg-white/15 px-1 py-0.2 text-[7px] text-white">
+                    {hud.elementalReactionBanner.user}
+                  </span>
+                )}
+              </div>
+              <div
+                className="font-anime mt-0.5 text-[22px] leading-tight font-black tracking-tight text-white"
+                style={{
+                  textShadow: `0 2px 0 #080f1a, 0 0 16px ${hud.elementalReactionBanner.color}`,
+                  WebkitTextStroke: '0.8px #080f1a',
+                }}
+              >
+                {hud.elementalReactionBanner.label}
+              </div>
+              <div className="text-[8px] font-bold text-slate-200">
+                {hud.elementalReactionBanner.desc}
+              </div>
+            </div>
+          </div>
+        )}
+
         {/* Dramatic Anime Transformation Cut-In Banner (when enraged / awakened!) */}
         {hud.transformCutin && !hud.beamActive && !hud.ultimateActive && (
           <div
@@ -1145,18 +1391,26 @@ export default function App() {
             className="pointer-events-none absolute top-[20%] right-0 left-0 z-25 flex items-center"
           >
             <div
+              key={`${hud.transformCutin.side}-${hud.transformCutin.formName}`}
               style={{ borderColor: hud.transformCutin.color }}
-              className="animate-notif relative flex h-[68px] w-full items-center justify-between overflow-hidden border-y-2 bg-[#070d18]/92 px-2.5 shadow-[0_10px_28px_rgba(0,0,0,0.85)]"
+              className="animate-cutin relative flex h-[68px] w-full items-center justify-between overflow-hidden border-y-2 bg-[#070d18]/92 px-2.5 shadow-[0_10px_28px_rgba(0,0,0,0.85)]"
             >
+              <div
+                aria-hidden="true"
+                className="animate-cutin-sheen pointer-events-none absolute inset-y-0 left-0 w-24"
+                style={{
+                  background: `linear-gradient(90deg, transparent 0%, ${hud.transformCutin.color}55 50%, transparent 100%)`,
+                }}
+              />
               <img
                 src={getCutinSpriteUrl(hud.transformCutin.styleKey)}
                 alt={hud.transformCutin.formName}
-                className={`h-[78px] w-[124px] shrink-0 object-cover object-top ${
+                className={`relative z-10 h-[78px] w-[124px] shrink-0 object-cover object-top ${
                   hud.transformCutin.side === 'p2' ? 'order-2 -scale-x-100' : 'order-1'
                 }`}
               />
               <div
-                className={`min-w-0 flex-1 px-2 ${
+                className={`relative z-10 min-w-0 flex-1 px-2 ${
                   hud.transformCutin.side === 'p2' ? 'order-1 text-left' : 'order-2 text-right'
                 }`}
               >
@@ -1631,70 +1885,78 @@ export default function App() {
           </div>
         </div>
 
-        {/* Collapsible Control & Studio Drawer */}
-        {!liveMode && (
-          <ControlDrawer
-            open={drawerOpen}
-            onClose={() => setDrawerOpen(false)}
-            settings={settings}
-            hud={hud}
-            wsUrl={wsUrl}
-            onWsUrlChange={setWsUrl}
-            wsStatus={wsStatus}
-            onToggleWs={handleToggleWs}
-            tiktokHandle={tiktokHandle}
-            onTiktokHandleChange={handleTiktokHandleChange}
-            tiktokStatus={tiktokStatus}
-            onConnectTiktok={connectTiktok}
-            onDisconnectTiktok={disconnectTiktok}
-            onUpdateSettings={(patch) => engineRef.current?.updateSettings(patch)}
-            onApplyPreset={(presetId) => engineRef.current?.applyPreset(presetId)}
-            onClearSavedData={() => engineRef.current?.clearSavedData()}
-            onClearCache={() => engineRef.current?.clearSpriteCaches()}
-            onCycleStyle={(side) => engineRef.current?.cycleFighterStyle(side)}
-            onJoinViewer={(name) => engineRef.current?.joinViewer(name)}
-            onHeal={(side) => engineRef.current?.triggerHeal(side)}
-            onTriggerAssist={(side) => engineRef.current?.triggerAssistStrike(side, 'Host')}
-            onPowerUp={(side) => engineRef.current?.triggerPowerUp(side)}
-            onRush={(side) => engineRef.current?.triggerRushCombo(side)}
-            onVanish={(side) => engineRef.current?.triggerInstantVanish(side)}
-            onBarrage={(side) => engineRef.current?.triggerKiBarrage(side)}
-            onFlurry={() => engineRef.current?.triggerMidAirFlurry()}
-            onUltimate={(side) => engineRef.current?.triggerUltimate(side)}
-            onBeamClash={() => engineRef.current?.startBeamClash()}
-            onSendLike={(count) => engineRef.current?.addLikes(count, 'Viewer')}
-            onCastVote={(side) => engineRef.current?.castVote(side, 'Viewer')}
-            onResetVotes={() => engineRef.current?.resetVotes()}
-            onSimulateGift={(giftName, user, coins) =>
-              engineRef.current?.handleGiftByName(giftName, user, coins)
-            }
-            onSimulateTopGifter={(name, coins) =>
-              engineRef.current?.simulateTopGifter(name, coins)
-            }
-            onSimulateReturningViewer={(name) =>
-              engineRef.current?.simulateReturningViewer(name)
-            }
-            onSimulateChat={(user, text) =>
-              engineRef.current?.simulateChat(user, text)
-            }
-            onSpawnOrb={() => engineRef.current?.spawnArenaOrb()}
-            onTriggerArenaEvent={(ev: ArenaEventType | undefined) =>
-              engineRef.current?.triggerArenaEvent(ev)
-            }
-            onStartBossRaid={(hp) => engineRef.current?.startBossRaid(hp)}
-            onStopBossRaid={() => engineRef.current?.endBossRaid(false)}
-            onAttackBossRaid={(attacker, damage) =>
-              engineRef.current?.attackBossRaid(attacker, damage)
-            }
-            onStartTournament={(size: TournamentSize) =>
-              engineRef.current?.startTournament(size)
-            }
-            onStopTournament={() => engineRef.current?.stopTournament()}
-            onSetMatchMode={(mode: MatchMode) => engineRef.current?.setMatchMode(mode)}
-            onTriggerTagSwap={(side) => engineRef.current?.triggerTagSwap(side, 'Host')}
-            onToggleLiveMode={handleToggleLiveMode}
-            onReset={() => engineRef.current?.resetArena()}
-          />
+        {/* Collapsible Control & Studio Drawer (lazy-loaded on first open for fast boot) */}
+        {!liveMode && drawerOpen && (
+          <Suspense fallback={null}>
+            <ControlDrawer
+              open={drawerOpen}
+              onClose={() => setDrawerOpen(false)}
+              settings={settings}
+              hud={hud}
+              wsUrl={wsUrl}
+              onWsUrlChange={setWsUrl}
+              wsStatus={wsStatus}
+              onToggleWs={handleToggleWs}
+              tiktokHandle={tiktokHandle}
+              onTiktokHandleChange={handleTiktokHandleChange}
+              tiktokStatus={tiktokStatus}
+              onConnectTiktok={connectTiktok}
+              onDisconnectTiktok={disconnectTiktok}
+              onUpdateSettings={(patch) => engineRef.current?.updateSettings(patch)}
+              onApplyPreset={(presetId) => engineRef.current?.applyPreset(presetId)}
+              onClearSavedData={() => engineRef.current?.clearSavedData()}
+              onClearCache={() => engineRef.current?.clearSpriteCaches()}
+              onCycleStyle={(side) => engineRef.current?.cycleFighterStyle(side)}
+              onJoinViewer={(name) => engineRef.current?.joinViewer(name)}
+              onHeal={(side) => engineRef.current?.triggerHeal(side)}
+              onTriggerAssist={(side) => engineRef.current?.triggerAssistStrike(side, 'Host')}
+              onPowerUp={(side) => engineRef.current?.triggerPowerUp(side)}
+              onRush={(side) => engineRef.current?.triggerRushCombo(side)}
+              onVanish={(side) => engineRef.current?.triggerInstantVanish(side)}
+              onBarrage={(side) => engineRef.current?.triggerKiBarrage(side)}
+              onFlurry={() => engineRef.current?.triggerMidAirFlurry()}
+              onUltimate={(side) => engineRef.current?.triggerUltimate(side)}
+              onBeamClash={() => engineRef.current?.startBeamClash()}
+              onSendLike={(count) => engineRef.current?.addLikes(count, 'Viewer')}
+              onCastVote={(side) => engineRef.current?.castVote(side, 'Viewer')}
+              onResetVotes={() => engineRef.current?.resetVotes()}
+              onSimulateGift={(giftName, user, coins) =>
+                engineRef.current?.handleGiftByName(giftName, user, coins)
+              }
+              onSimulateTopGifter={(name, coins) =>
+                engineRef.current?.simulateTopGifter(name, coins)
+              }
+              onSimulateReturningViewer={(name) =>
+                engineRef.current?.simulateReturningViewer(name)
+              }
+              onSimulateChat={(user, text) =>
+                engineRef.current?.simulateChat(user, text)
+              }
+              onSpawnOrb={() => engineRef.current?.spawnArenaOrb()}
+              onTriggerArenaEvent={(ev: ArenaEventType | undefined) =>
+                engineRef.current?.triggerArenaEvent(ev)
+              }
+              onStartBossRaid={(hp) => engineRef.current?.startBossRaid(hp)}
+              onStopBossRaid={() => engineRef.current?.endBossRaid(false)}
+              onAttackBossRaid={(attacker, damage) =>
+                engineRef.current?.attackBossRaid(attacker, damage)
+              }
+              onStartTournament={(size: TournamentSize) =>
+                engineRef.current?.startTournament(size)
+              }
+              onStopTournament={() => engineRef.current?.stopTournament()}
+              onSetMatchMode={(mode: MatchMode) => engineRef.current?.setMatchMode(mode)}
+              onTriggerTagSwap={(side) => engineRef.current?.triggerTagSwap(side, 'Host')}
+              onTriggerElementalSpell={(side, style) =>
+                engineRef.current?.triggerElementalSpell(side, style, 'Host')
+              }
+              onChallengeViewer={(challenger, target, element) =>
+                engineRef.current?.challengeViewer(challenger, target, element)
+              }
+              onToggleLiveMode={handleToggleLiveMode}
+              onReset={() => engineRef.current?.resetArena()}
+            />
+          </Suspense>
         )}
       </div>
     </main>
